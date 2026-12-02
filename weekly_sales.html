@@ -274,20 +274,52 @@ dialog::backdrop { background: rgba(0,0,0,.5); }
 /* ============================================================
    Weekly Sales dashboard — self-contained, no external libraries.
    Input: "Sales History order date" CSV export (rolling year).
+   Optional input: "Quarterly Averages" CSV (built from the 3-year history).
+
+   DATA FLOW (each stage only re-runs when something it depends on changes):
+
+     CSV text
+       └─ buildModel()   parse once → columnar typed arrays + string dictionaries   (S.model)
+            └─ aggregate()  bucket rows into weeks; sum revenue per key per week  (S.agg)
+                 │          re-runs when: date basis, week start day, samples toggle change
+                 └─ analyze()  everything for the SELECTED week: KPIs, top lists,
+                      │        growers/decliners, anomalies, seasonal context        (S.view)
+                      │        re-runs when: week, baseline length, min $, "analyze by" change
+                      └─ renderAll()  draw HTML tables / SVG charts from S.view
+
+   DAY NUMBERS: all dates are stored as integer "day numbers" = days since
+   1970-01-01 (UTC). That makes week math simple integer arithmetic and avoids
+   time-zone / daylight-saving bugs that come with JS Date objects.
    ============================================================ */
 
-const NODAY = -2147483648;
-const DAY_MS = 864e5;
-const DB_NAME = "weeklySalesDash";   // separate from other tools' IndexedDB
+const NODAY = -2147483648;           // sentinel for "missing/invalid date" (smallest Int32)
+const DAY_MS = 864e5;                // milliseconds in a day (86,400,000)
+const DB_NAME = "weeklySalesDash";   // separate from other tools' IndexedDB ("myApp") so nothing collides
 const STORE = "data";
 
+/* Global app state. One object so it's easy to inspect in the browser console (type S). */
 const S = {
-    model: null, agg: null, view: null,
-    basis: "order", dow: 1, dim: "short", baseN: 13, minRev: 1000, exSamples: true,
-    week: null, anomFilter: "all", csv: {}
+    model: null,        // parsed sales rows (see buildModel)
+    agg: null,          // weekly aggregates (see aggregate)
+    view: null,         // results for the selected week (see analyze)
+    qa: null,           // optional quarterly averages (see buildQA)
+    basis: "order",     // which date buckets rows into weeks: "order" or "invoice"
+    dow: 1,             // first day of the week: 1 = Monday, 0 = Sunday
+    dim: "short",       // "Analyze by": "short" (short_code), "item" (item_id) or "cust" (customer_name)
+    baseN: 13,          // number of complete weeks before the selected week used as the baseline
+    minRev: 1000,       // ignore growers/decliners smaller than this $/week
+    exSamples: true,    // drop rows whose customer name contains "sample"
+    week: null,         // index of the selected week in S.agg.weeks
+    anomFilter: "all",  // which anomaly type chip is active
+    csv: {}             // last rendered rows per table, used by the CSV download buttons
 };
 
-/* ---------- formatting ---------- */
+/* ---------- formatting helpers ----------
+   money(1234.5) → "$1,235"   money2 → "$1,234.50"   moneyK → "$1.2k" / "$1.43M" (for KPI tiles)
+   pctTxt(0.153) → "+15%"     chg(a, b) → a/b - 1 (null when b is 0, i.e. no basis to compare)
+   chgHtml(a, b) → coloured "▲ +15%" / "▼ -8%" span, or "new" when there was nothing before.
+   esc() HTML-escapes text so names with & < > quotes can't break the page.
+   fmtDay(dayNumber) → "Nov 16" etc. All date formatting uses UTC to match the day-number scheme. */
 const nf0 = new Intl.NumberFormat("en-US", { maximumFractionDigits: 0 });
 const nf2 = new Intl.NumberFormat("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const money = v => (v < 0 ? "-$" : "$") + nf0.format(Math.abs(v));
@@ -315,6 +347,10 @@ const fmtDow = d => dayDate(d).toLocaleDateString("en-US", { weekday: "short", t
 const dowOf = d => ((d + 4) % 7 + 7) % 7; // 0 = Sunday (1970-01-01 was a Thursday)
 
 /* ---------- parsing ---------- */
+
+/* Convert a date string to a day number (days since 1970-01-01 UTC).
+   Accepts "7/20/2026", "7/20/26" (2-digit year → 20xx) and ISO "2026-07-20".
+   Returns NODAY for blank or unrecognised values so callers can skip the row. */
 function toDay(s) {
     if (s == null) return NODAY;
     s = String(s).trim();
@@ -331,6 +367,8 @@ function toDay(s) {
     if (!(y > 1990 && m >= 1 && m <= 12 && d >= 1 && d <= 31)) return NODAY;
     return Math.floor(Date.UTC(y, m - 1, d) / DAY_MS);
 }
+/* Convert a numeric/money string to a number. Handles "$7.50", "1,234", and
+   accounting negatives like "(12.00)". Returns NaN when it isn't a number. */
 function num(s) {
     if (s == null) return NaN;
     s = String(s).trim();
@@ -342,61 +380,80 @@ function num(s) {
     return neg ? -v : v;
 }
 
-// Streaming CSV parser (RFC4180 quotes); calls onRow(fieldsArray) per record.
+/* Streaming CSV parser. Calls onRow(arrayOfStrings) once per record (the header is row 1).
+   Follows the standard CSV rules: fields may be wrapped in double quotes, a quoted field can
+   contain commas/newlines, and "" inside quotes means a literal quote — e.g. "FULL SOURCE, LLC.".
+   It walks the text with character codes rather than split() because split can't handle
+   quoted commas, and this avoids building a 230k-element array of lines in memory.
+   Character codes used: 34 = "   44 = ,   10 = \n   13 = \r   0xFEFF = byte-order mark. */
 function parseCSV(text, onRow) {
-    let i = text.charCodeAt(0) === 0xFEFF ? 1 : 0;
+    let i = text.charCodeAt(0) === 0xFEFF ? 1 : 0;   // skip a UTF-8 BOM if the export added one
     const n = text.length;
     let row = [];
     while (i < n) {
         let c = text.charCodeAt(i);
         if (c === 34) {
+            // Quoted field: jump from quote to quote with indexOf (fast), un-doubling "" as we go.
             let j = i + 1, val = "";
             for (;;) {
                 const k = text.indexOf('"', j);
-                if (k < 0) { val += text.slice(j); i = n; break; }
+                if (k < 0) { val += text.slice(j); i = n; break; }          // unterminated quote: take the rest
                 val += text.slice(j, k);
-                if (text.charCodeAt(k + 1) === 34) { val += '"'; j = k + 2; }
-                else { i = k + 1; break; }
+                if (text.charCodeAt(k + 1) === 34) { val += '"'; j = k + 2; } // "" → literal "
+                else { i = k + 1; break; }                                   // closing quote
             }
             row.push(val);
+            // ignore any stray characters between the closing quote and the next delimiter
             while (i < n) { c = text.charCodeAt(i); if (c === 44 || c === 10 || c === 13) break; i++; }
         } else {
+            // Unquoted field: read up to the next comma or line break.
             let j = i;
             while (j < n) { c = text.charCodeAt(j); if (c === 44 || c === 10 || c === 13) break; j++; }
             row.push(text.slice(i, j));
             i = j;
         }
-        if (i >= n) { onRow(row); return; }
+        if (i >= n) { onRow(row); return; }                 // end of file without a trailing newline
         c = text.charCodeAt(i);
-        if (c === 44) { i++; if (i >= n) { row.push(""); onRow(row); return; } continue; }
-        if (c === 13 && text.charCodeAt(i + 1) === 10) i += 2; else i++;
+        if (c === 44) { i++; if (i >= n) { row.push(""); onRow(row); return; } continue; } // comma → next field
+        if (c === 13 && text.charCodeAt(i + 1) === 10) i += 2; else i++;                   // \r\n or \n → end of record
         onRow(row); row = [];
     }
 }
 
+/* Parse the sales CSV into a compact "columnar" model.
+   Instead of 230k row objects, each column is one array (day[i], qty[i], rev[i] … all describe row i).
+   Typed arrays (Int32Array / Float64Array) are much smaller and faster to loop over, and they
+   store cleanly in IndexedDB.
+   Text columns used for grouping (item, short code, customer) are "interned": each distinct
+   string gets a small integer id, rows store the id, and names.item[id] gives the text back.
+   This makes grouping a cheap integer lookup instead of a string hash.
+   Also collects whole-file data-quality counts (dq) shown in the "Data checks" panel. */
 function buildModel(text, fileName) {
-    let header = null, H = {};
-    const dict = () => ({ map: new Map(), list: [] });
+    let header = null, H = {};                         // H maps column name → column position
+    const dict = () => ({ map: new Map(), list: [] }); // string → id map, plus id → string list
     const D = { item: dict(), short: dict(), cust: dict() };
+    // intern(dict, "CR921") returns the existing id for that string, or assigns the next id
     const intern = (d, s) => { let k = d.map.get(s); if (k === undefined) { k = d.list.length; d.list.push(s); d.map.set(s, k); } return k; };
+    // Plain arrays while reading (they can grow); converted to typed arrays at the end.
     const C = { day: [], iday: [], item: [], short: [], cust: [], qty: [], rev: [], cogs: [], price: [], flags: [], order: [], inv: [], line: [], ship2: [] };
     const dq = { rows: 0, dropped: 0, dropReasons: {}, dupes: 0, dupeRev: 0, invBeforeOrder: 0, noInvoice: 0, zeroPriceNonSample: 0, negQty: 0,
                  altDiffRows: 0, altDiffRev: 0, noCogs: 0 };
-    const seen = new Set();
+    const seen = new Set();   // keys of lines already read, for duplicate detection
     const need = ["order_date", "item_id", "customer_name", "qty_shipped", "unit_price"];
     let missingCols = null;
 
     parseCSV(text, f => {
         if (!header) {
+            // First record = header. Columns are looked up by name, so column order in the export doesn't matter.
             header = f.map(h => h.trim().toLowerCase());
             header.forEach((h, k) => H[h] = k);
             missingCols = need.filter(c => H[c] === undefined);
             return;
         }
-        if (f.length === 1 && f[0] === "") return;
-        if (missingCols.length) return;
+        if (f.length === 1 && f[0] === "") return;   // blank line
+        if (missingCols.length) return;              // wrong file; error is thrown after parsing
         dq.rows++;
-        const g = c => H[c] === undefined ? "" : (f[H[c]] ?? "");
+        const g = c => H[c] === undefined ? "" : (f[H[c]] ?? "");   // get a field by column name ("" if absent)
         const day = toDay(g("order_date"));
         const item = g("item_id").trim();
         const qty = num(g("qty_shipped"));
@@ -407,33 +464,43 @@ function buildModel(text, fileName) {
         if (!isFinite(qty)) return drop("bad qty_shipped");
         if (!isFinite(up)) return drop("bad unit_price");
 
+        // REVENUE. qty_shipped is in base units (each/pair). unit_price is quoted per pricing unit
+        // (e.g. per DZ of 12). So price per base unit = unit_price / pricing_unit_size, and
+        // revenue = qty_shipped × that. Example: 288 pairs at $166/DZ → 288 × 166/12 = $3,984.
         let pus = num(g("pricing_unit_size")); if (!(pus > 0)) pus = 1;
         const pricePerBase = up / pus;
         const rev = qty * pricePerBase;
+        // For transparency, measure how different the older formula (qty_shipped_sales_unit × unit_price)
+        // would be. They disagree whenever the sales unit differs from the pricing unit
+        // (e.g. sold by DZ but priced per EA). The total is reported in "How this is calculated".
         const qsu = num(g("qty_shipped_sales_unit"));
         if (isFinite(qsu)) {
             const alt = qsu * up;
             if (Math.abs(alt - rev) > 0.01) { dq.altDiffRows++; dq.altDiffRev += rev - alt; }
         }
+        // COGS. cogs_amount is a cost per base unit, so total cost = qty_shipped × cogs_amount.
+        // (Checked against the data: this gives a ~41% margin overall, which is plausible.)
         let cogsU = num(g("cogs_amount"));
         if (!isFinite(cogsU)) { cogsU = 0; dq.noCogs++; }
         const cogs = qty * cogsU;
         const custName = (g("customer_name").trim() || "(blank customer)");
-        const isSample = /sample/i.test(custName);
+        const isSample = /sample/i.test(custName);   // e.g. "SAMPLES 1005 Bill Hanley"
         const iday = toDay(g("invoice_date"));
         if (iday === NODAY) dq.noInvoice++;
         else if (iday < day) dq.invBeforeOrder++;
         if (qty < 0) dq.negQty++;
         if (up === 0 && !isSample && qty > 0) dq.zeroPriceNonSample++;
 
+        // DUPLICATES. The same invoice + order + line + item + qty seen twice is almost certainly
+        // a double-exported row. flags bit 2 marks the repeat so it can be listed as an anomaly.
         const inv = g("invoice_no").trim(), line = g("oe_line_number").trim(), order = g("order_no").trim();
         const key = inv + "|" + order + "|" + line + "|" + item + "|" + qty;
-        let flags = isSample ? 1 : 0;
+        let flags = isSample ? 1 : 0;   // flags bit 1 = sample customer
         if (inv && line) {
             if (seen.has(key)) { dq.dupes++; dq.dupeRev += rev; flags |= 2; }
             else seen.add(key);
         }
-        const sc = g("short_code").trim() || item;
+        const sc = g("short_code").trim() || item;   // fall back to item_id if short_code is blank
         C.day.push(day); C.iday.push(iday);
         C.item.push(intern(D.item, item));
         C.short.push(intern(D.short, sc));
@@ -458,6 +525,13 @@ function buildModel(text, fileName) {
 }
 
 /* ---------- quarterly averages file (optional, from the 3-year history) ---------- */
+
+/* Parse "Quarterly Averages (3 years, Nov).csv" into lookup tables:
+     S.qa.map[level].get(name)[quarter] → { avg, si, gm, units, yr: {2024: avgWeekly, ...} }
+   level is "total" / "short" / "item" / "cust", matching the dashboard's dimension names.
+   The quarter array is indexed 1..4 (index 0 unused) so e[4] means Q4.
+   avg = average weekly revenue in that quarter over 3 years; si = seasonality index
+   (that quarter's average week ÷ the row's average week across all quarters, 1.00 = typical). */
 function buildQA(text, fileName) {
     let H = null, years = [];
     const lv = { short_code: "short", item_id: "item", customer: "cust", TOTAL: "total" };
@@ -484,11 +558,23 @@ function buildQA(text, fileName) {
     if (!map.total.size && !map.short.size) throw new Error("No quarterly rows found.");
     return { fileName, map, years };
 }
+// Quarter / year a week belongs to, judged by its middle day (start + 3) so a week that
+// straddles a quarter boundary goes to the quarter holding most of its days.
 const qOfWeek = W => Math.floor(dayDate(W.start + 3).getUTCMonth() / 3) + 1;
 const yOfWeek = W => dayDate(W.start + 3).getUTCFullYear();
+// Look up a row's quarterly entry (null if no quarterly file is loaded or the name isn't in it).
 const qaEntry = (dim, name) => S.qa ? (S.qa.map[dim === "total" ? "total" : dim].get(name) || null) : null;
+// Seasonality index for quarter q. A quarter missing from the file means it had no sales → 0.
 const siOf = (e, q) => { if (!e) return null; const x = e[q]; return x && isFinite(x.si) ? x.si : 0; };
-// Seasonally-adjusted expectation: recent baseline average x (this quarter's index / avg index of the baseline weeks' quarters)
+
+/* Seasonally adjusted expectation for the selected week w.
+     expected = baselineAvg × (index of this week's quarter ÷ average index of the baseline weeks' quarters)
+   Why: the 13-week baseline reflects the CURRENT run rate (which already includes ~15–20%/yr growth),
+   but it may come from a stronger or weaker season. Re-scaling it by the seasonality ratio answers
+   "what would a normal week look like right now, at this time of year?"
+   Example: CR921 baseline is mostly Q3 (index 1.36), this week is Q4 (index 0.77)
+   → expectation ≈ baseline × 0.77 / ~1.04 ≈ 0.74 × baseline.
+   clamp=true limits the ratio to 0.5–2× for individual rows, whose indexes can be noisy. */
 function seasonalExp(e, baseAvg, w, base, clamp) {
     if (!e || !base.length) return null;
     const m = base.reduce((s, j) => s + siOf(e, qOfWeek(S.agg.weeks[j])), 0) / base.length;
@@ -501,7 +587,12 @@ function qaStatusText() {
     $("qaStatus").textContent = S.qa ? `· Seasonal: ${S.qa.fileName}` : "";
 }
 
-/* ---------- IndexedDB (remember last file) ---------- */
+/* ---------- IndexedDB (remember last file) ----------
+   IndexedDB is the browser's built-in database. It is used only so the last loaded files
+   are still there when the page is reopened. Two records are stored: id "model" (parsed sales
+   file) and id "qa" (quarterly averages). Nothing leaves the computer. Clearing the browser's
+   site data, or loading a new file, replaces them. Errors are swallowed: caching is a
+   convenience, and the dashboard works without it. */
 function openDB() {
     return new Promise((res, rej) => {
         const r = indexedDB.open(DB_NAME, 1);
@@ -522,13 +613,29 @@ async function loadModel(id = "model") {
     } catch (e) { return null; }
 }
 
-/* ---------- aggregation (re-run when basis / week start / samples change) ---------- */
+/* ---------- aggregation (re-run when basis / week start / samples change) ----------
+   Buckets every row into a week and pre-computes per-week sums so later steps never
+   have to loop over all 230k rows again for basic totals.
+
+   Output (S.agg):
+     weeks[w]       one object per week: start/end day, partial flag, total rev/cogs/lines/orders/customers,
+                    plus per-day lines & revenue (dayLines[0..6]) for the "day gap" check
+     A[dim]         per-dimension weekly sums, stored as FLAT arrays of size K × nW
+                    (K = number of distinct keys). Key k's value in week w is at index k * nW + w.
+                    One big array is far faster and smaller than K separate arrays or nested maps.
+     wk[i]          week index of row i (-1 = excluded: no date, or a sample when samples are excluded)
+     weekRows[w]    list of row indexes in week w, for line-level work on the selected week */
 function aggregate() {
     const M = S.model, basis = S.basis === "invoice" ? M.iday : M.day;
+    // date range of the file, using the chosen date basis
     let minD = Infinity, maxD = -Infinity;
     for (let i = 0; i < M.n; i++) { const d = basis[i]; if (d === NODAY) continue; if (d < minD) minD = d; if (d > maxD) maxD = d; }
+    // Day number of the first day of the week containing day d. dowOf(d) is 0=Sun … 6=Sat.
+    // Example with Monday weeks (S.dow=1): a Wednesday (3) goes back (3-1+7)%7 = 2 days to Monday.
     const wkStart = d => d - ((dowOf(d) - S.dow + 7) % 7);
-    const w0 = wkStart(minD), nW = (wkStart(maxD) - w0) / 7 + 1;
+    const w0 = wkStart(minD), nW = (wkStart(maxD) - w0) / 7 + 1;   // first week start, number of weeks
+    // A week is "partial" if the file doesn't cover all 7 of its days (first and last week of the
+    // export). Partial weeks are shown hatched and are never used in baselines.
     const weeks = [];
     for (let w = 0; w < nW; w++) {
         const start = w0 + w * 7, end = start + 6;
@@ -544,10 +651,11 @@ function aggregate() {
     const weekRows = Array.from({ length: nW }, () => []);
     const ordSets = Array.from({ length: nW }, () => new Set());
     const custSets = Array.from({ length: nW }, () => new Set());
+    // Single pass over every row: add it to its week's totals and to each dimension's weekly sums.
     for (let i = 0; i < M.n; i++) {
         const d = basis[i];
-        if (d === NODAY) continue;
-        if (S.exSamples && (M.flags[i] & 1)) continue;
+        if (d === NODAY) continue;                       // e.g. missing invoice date on invoice basis
+        if (S.exSamples && (M.flags[i] & 1)) continue;   // sample customer
         const w = (wkStart(d) - w0) / 7;
         wk[i] = w;
         weekRows[w].push(i);
@@ -557,8 +665,9 @@ function aggregate() {
         if (M.order[i]) ordSets[w].add(M.order[i]);
         custSets[w].add(M.cust[i]);
         for (const k of dims) {
-            const a = A[k], key = M[k][i], o = key * nW + w;
+            const a = A[k], key = M[k][i], o = key * nW + w;   // o = flat index for (key, week)
             a.rev[o] += r; a.cogs[o] += M.cogs[i]; a.qty[o] += M.qty[i]; a.lines[o]++;
+            // first week this key ever sold: separates "New" from "Reactivated" growers
             if (a.first[key] < 0 || w < a.first[key]) a.first[key] = w;
         }
     }
@@ -567,11 +676,17 @@ function aggregate() {
 }
 
 /* ---------- stats helpers ---------- */
+
+/* The baseline for week w: the n most recent COMPLETE weeks before w (partial weeks skipped).
+   Returns week indexes, newest first. Near the start of the file it may return fewer than n. */
 function baselineWeeks(w, n) {
     const out = [], weeks = S.agg.weeks;
     for (let j = w - 1; j >= 0 && out.length < n; j--) if (!weeks[j].partial) out.push(j);
     return out;
 }
+/* Mean and (population) standard deviation. The SD measures how much a key's weekly sales
+   normally bounce around, so "2 std devs above average" means unusually high for THAT key,
+   whether it's a $500/wk item or a $50k/wk item. */
 function meanSd(arr) {
     if (!arr.length) return { mean: 0, sd: 0 };
     let s = 0; for (const v of arr) s += v;
@@ -579,34 +694,42 @@ function meanSd(arr) {
     let q = 0; for (const v of arr) q += (v - mean) * (v - mean);
     return { mean, sd: Math.sqrt(q / arr.length) };
 }
+// Median (middle value): used for "normal price" because one odd price can't drag it like it drags an average.
 function median(arr) {
     if (!arr.length) return NaN;
     const a = Float64Array.from(arr).sort(), m = a.length >> 1;
     return a.length % 2 ? a[m] : (a[m - 1] + a[m]) / 2;
 }
+// quantile(arr, 0.95) = the value 95% of entries are at or below (linear interpolation). Used for "typical max qty".
 function quantile(arr, q) {
     if (!arr.length) return NaN;
     const a = Float64Array.from(arr).sort();
     const pos = (a.length - 1) * q, lo = Math.floor(pos), hi = Math.ceil(pos);
     return a[lo] + (a[hi] - a[lo]) * (pos - lo);
 }
+// All weekly revenue values for one key, as a view into the flat array (no copy).
 const series = (a, key, nW) => a.rev.subarray(key * nW, key * nW + nW);
 
-/* ---------- analysis for the selected week ---------- */
+/* ---------- analysis for the selected week ----------
+   Builds S.view: everything the page shows for the selected week.
+   Cheap to re-run (milliseconds), because the heavy summing was done in aggregate(). */
 function analyze() {
     const M = S.model, G = S.agg, w = S.week, nW = G.nW, W = G.weeks[w];
     const base = baselineWeeks(w, S.baseN);
+    // The right-hand "top" table shows the other side: customers when analyzing items, and vice versa.
     const otherDim = S.dim === "cust" ? "short" : "cust";
     const V = { w, W, base };
 
-    // week totals baseline
+    // Company-wide baseline for the KPI tiles. "Same week last year" = 52 weeks back, only if
+    // that week is complete in the file (a rolling-year export usually doesn't reach it).
     const bt = meanSd(base.map(j => G.weeks[j].rev));
     V.totBase = bt;
     const ly = w - 52 >= 0 && !G.weeks[w - 52].partial ? G.weeks[w - 52] : null;
     V.ly = ly;
     V.prev = w - 1 >= 0 ? G.weeks[w - 1] : null;
 
-    // top tables
+    // TOP TABLES: keys with revenue this week, largest first, each with comparisons to
+    // the prior week and to its own baseline average, plus margin and units.
     const topFor = (dim, limit) => {
         const a = G.A[dim], names = M.names[dim], out = [];
         for (let k = 0; k < a.K; k++) {
@@ -629,7 +752,10 @@ function analyze() {
     V.topOther = topFor(otherDim, 50);
     V.otherDim = otherDim;
 
-    // contributors in the selected week (who drove each key)
+    // CONTRIBUTORS: for each key, revenue split by the other side this week
+    // (for an item: which customers bought it; for a customer: which items).
+    // Used to count buyers and to tag growers as "One customer" vs "Broad-based".
+    // Result shape: Map(key → Map(contributor → revenue)).
     const rowsW = G.weekRows[w];
     const contrib = (dim, cdim) => {
         const map = new Map();
@@ -642,6 +768,7 @@ function analyze() {
     };
     const cdimFor = S.dim === "cust" ? "short" : "cust";
     const C = contrib(S.dim, cdimFor);
+    // Biggest contributor for key k: { n = number of contributors with sales, name, share of key's revenue }
     const topContrib = k => {
         const m = C.get(k); if (!m) return { n: 0, name: "", share: 0 };
         let best = -1, bestV = -Infinity, tot = 0, n = 0;
@@ -652,7 +779,11 @@ function analyze() {
     const C2 = contrib(otherDim, otherDim === "cust" ? "short" : "cust");
     for (const r of V.topOther) { const m = C2.get(r.key); r.nContrib = m ? [...m.values()].filter(v => v > 0).length : 0; }
 
-    // growers / decliners
+    /* GROWERS / DECLINERS / SUSTAINED — one pass over every key in the chosen dimension.
+       For each key: x = this week's revenue; mean/sd = its baseline weeks (weeks with no sales count as $0).
+       z = how many "normal bounces" x is from the mean. The divisor has floors
+       (10% of the mean, or $50) so steady, almost-never-changing keys don't produce huge z-scores
+       from a tiny wobble. */
     const a = G.A[S.dim], names = M.names[S.dim];
     const growers = [], decliners = [], sustained = [];
     const minRev = S.minRev;
@@ -664,7 +795,9 @@ function analyze() {
         const { mean, sd } = meanSd(bv);
         const active = bv.filter(v => v > 0).length;
         const z = (x - mean) / Math.max(sd, 0.1 * mean, 50);
-        // spikes
+        // SPIKE (unusual grower): material ($ ≥ min), at least 1.5× normal, AND ≥ 2 std devs above normal.
+        // All three are required: big-but-normal and odd-but-tiny both get filtered out.
+        // The tag says who drove it, which is the quickest way to tell a one-off order from real demand.
         if (x >= minRev && x >= 1.5 * mean && z >= 2) {
             const t = topContrib(k);
             let tag;
@@ -675,12 +808,16 @@ function analyze() {
             else tag = "Few " + (S.dim === "cust" ? "items" : "customers");
             growers.push({ key: k, name: names[k], rev: x, baseAvg: mean, lift: mean > 0 ? x / mean : null, z, excess: x - mean, active, nBase: base.length, top: t, tag });
         }
-        // declines
+        // DECLINE: normally material (avg ≥ min), this week at most half of normal, and either clearly
+        // below its usual range (z ≤ -1.5) or zero after selling in ≥ 75% of baseline weeks (a regular went quiet).
         if (mean >= minRev && x <= 0.5 * mean && (z <= -1.5 || (x === 0 && active >= 0.75 * base.length))) {
             const prevNZ = (() => { for (let j = w - 1; j >= 0; j--) if (a.rev[off + j] > 0) return j; return -1; })();
             decliners.push({ key: k, name: names[k], rev: x, baseAvg: mean, chg: chg(x, mean), z, lost: mean - x, active, nBase: base.length, lastWk: prevNZ });
         }
-        // sustained (last 4 weeks vs the baseline before them)
+        // SUSTAINED GROWER: a trend rather than a spike. Compares the last 4 weeks to the baseline
+        // BEFORE those 4 weeks (preBase), so the growth isn't partly hidden inside its own baseline.
+        // Requires 4-wk avg ≥ 1.5× prior, and at least 3 of the 4 weeks above the prior level,
+        // so one huge week can't qualify on its own.
         if (last4.length === 4 && preBase.length >= 4) {
             const l4 = last4.map(j => a.rev[off + j]);
             const l4avg = l4.reduce((s, v) => s + v, 0) / 4;
@@ -691,6 +828,7 @@ function analyze() {
             }
         }
     }
+    // Rank by DOLLARS above/below normal (not %), so the list leads with what matters most to the business.
     growers.sort((p, q) => q.excess - p.excess);
     decliners.sort((p, q) => q.lost - p.lost);
     sustained.sort((p, q) => q.excess - p.excess);
@@ -699,7 +837,10 @@ function analyze() {
     V.sustained = sustained.slice(0, 40);
     V.counts = { growers: growers.length, decliners: decliners.length, sustained: sustained.length };
 
-    // seasonal context from the quarterly averages file (if loaded)
+    // SEASONAL CONTEXT (only when the quarterly averages file is loaded).
+    // Adds to each displayed row: si (this quarter's seasonality index), q3 (3-yr avg/wk for this
+    // quarter) and exp (seasonally adjusted expectation, see seasonalExp). Only the rows actually shown
+    // (top 50 / top 40 lists) are decorated, which keeps this fast.
     V.q = qOfWeek(W); V.year = yOfWeek(W);
     if (S.qa) {
         const decorate = (rows, dim) => rows.forEach(r => {
@@ -712,6 +853,7 @@ function analyze() {
         });
         decorate(V.topMain, S.dim); decorate(V.topOther, otherDim);
         decorate(V.growers, S.dim); decorate(V.decliners, S.dim); decorate(V.sustained, S.dim);
+        // Company total for the "Seasonal check" KPI tile (unclamped, since the total is stable).
         const te = qaEntry("total", "ALL");
         if (te && te[V.q]) {
             const lyYear = V.year - 1;
@@ -727,6 +869,11 @@ function analyze() {
     S.view = V;
 }
 
+/* Anomalies for the selected week. Each anomaly has:
+     type, sev ("high" / "med" / "low"), date, cust, item, order, detail (plain-English reason),
+     impact ($ effect; negative = money lost or missing).
+   Line-level checks look at each sales line in the week; week-level checks look at totals.
+   Thresholds are written inline below. Severity is mostly driven by $ impact. */
 function findAnomalies(base) {
     const M = S.model, G = S.agg, w = S.week, nW = G.nW, W = G.weeks[w];
     const rowsW = G.weekRows[w];
@@ -735,7 +882,12 @@ function findAnomalies(base) {
     const itemName = i => M.names.item[M.item[i]];
     const basisDay = S.basis === "invoice" ? M.iday : M.day;
 
-    // --- reference prices & quantities from all OTHER weeks (so the anomaly doesn't set its own baseline)
+    // --- Reference prices & quantities from all OTHER weeks, so an odd line doesn't set its own baseline.
+    // Only items sold this week are collected, which keeps it fast.
+    //   itemPrices: item → every per-unit price it sold at
+    //   ciPrices:   (customer, item) → that customer's past prices (customer-specific pricing is common)
+    //   itemQty:    item → every line quantity (for "unusually large order")
+    // The (customer, item) pair is packed into one number, cust * 1e6 + item, as a fast Map key.
     const itemsW = new Set(), ciW = new Set();
     for (const i of rowsW) { itemsW.add(M.item[i]); ciW.add(M.cust[i] * 1e6 + M.item[i]); }
     const itemPrices = new Map(), ciPrices = new Map(), itemQty = new Map();
@@ -753,6 +905,8 @@ function findAnomalies(base) {
             if (ciW.has(ck)) { let b = ciPrices.get(ck); if (!b) ciPrices.set(ck, b = []); b.push(M.price[i]); }
         }
     }
+    // Medians / 95th percentiles are computed lazily and cached per item. Items need ≥ 5 priced
+    // lines (median) or ≥ 10 lines (p95) of history, or the check is skipped as too thin to judge.
     const medCache = new Map(), p95Cache = new Map();
     const itemMed = it => { if (!medCache.has(it)) { const a = itemPrices.get(it) || []; medCache.set(it, a.length >= 5 ? median(a) : NaN); } return medCache.get(it); };
     const itemP95 = it => { if (!p95Cache.has(it)) { const a = itemQty.get(it) || []; p95Cache.set(it, a.length >= 10 ? quantile(a, 0.95) : NaN); } return p95Cache.get(it); };
@@ -764,21 +918,27 @@ function findAnomalies(base) {
         order: i == null ? "" : M.order[i], detail
     });
 
+    // --- Line-level checks. q = qty, p = price per base unit, r = revenue, cg = cost.
     for (const i of rowsW) {
         const q = M.qty[i], p = M.price[i], r = M.rev[i], cg = M.cogs[i], sample = M.flags[i] & 1;
+        // Duplicate: flagged during parsing (same invoice/order/line/item/qty seen before).
         if (M.flags[i] & 2) add("Duplicate line", "med", i, `Same invoice ${M.inv[i]} / line ${M.line[i]} appears more than once`, r);
+        // Credit / return: negative qty or revenue. High if ≥ $1,000. Other checks don't apply to credits.
         if (q < 0 || r < 0) { add("Credit / return", Math.abs(r) >= 1000 ? "high" : "med", i, `Qty ${nf0.format(q)} — credit of ${money2(r)}`, r); continue; }
         if (q === 0) continue;
+        // No-charge: shipped at $0 to a customer that isn't a samples account. Impact = the cost given away.
         if (p === 0) {
             if (!sample && cg > 0) add("No-charge line", cg >= 250 ? "high" : "med", i, `Shipped ${nf0.format(q)} at $0 to a non-sample customer (cost ${money2(cg)})`, -cg);
             continue;
         }
-        // below cost
+        // Below cost: revenue < cost by at least $25 (smaller losses are ignored as rounding/noise). High if loss ≥ $250.
         if (cg > 0 && r < cg) {
             const loss = r - cg;
             if (loss <= -25) add("Sold below cost", loss <= -250 ? "high" : "med", i, `Revenue ${money2(r)} vs cost ${money2(cg)} (margin ${pctTxt((r - cg) / r)})`, loss);
         }
-        // price deviation
+        // Price deviation. Prefer the customer's own usual price for this item (needs 3+ past lines; ±20%),
+        // since customers have negotiated prices. Otherwise compare with the item's overall median (looser ±40%).
+        // Impact = (this price − normal price) × qty. Lines with under $50 of impact are skipped. High if ≥ $500.
         const ck = M.cust[i] * 1e6 + M.item[i];
         const cp = ciPrices.get(ck);
         let ref = NaN, thr, basisTxt;
@@ -792,20 +952,24 @@ function findAnomalies(base) {
                     `${money2(p)}/unit vs ${basisTxt} ${money2(ref)} (${pctTxt(dev)})`, impact);
             }
         }
-        // unusually large line
+        // Unusually large order: line qty > 3× the item's 95th-percentile line qty, and ≥ $1,000.
+        // Impact shown is the line's revenue (it isn't a loss, just worth knowing about). High if ≥ $10,000.
         const p95 = itemP95(M.item[i]);
         if (p95 > 0 && q > 3 * p95 && r >= 1000) {
             add("Unusually large order", r >= 10000 ? "high" : "med", i, `Qty ${nf0.format(q)} vs typical max (p95) ${nf0.format(p95)} — ${(q / p95).toFixed(1)}×`, r);
         }
     }
 
-    // --- week-level checks
+    // --- Week-level checks
+    // Week total: whole-company revenue ≥ 2 std devs from the baseline (high at 3).
     const bt = meanSd(base.map(j => G.weeks[j].rev));
     if (base.length >= 4 && bt.sd > 0) {
         const z = (W.rev - bt.mean) / bt.sd;
         if (Math.abs(z) >= 2) out.push({ type: "Week total", sev: Math.abs(z) >= 3 ? "high" : "med", date: W.start, cust: "", item: "", order: "",
             detail: `Week revenue ${money(W.rev)} is ${Math.abs(z).toFixed(1)} std devs ${z > 0 ? "above" : "below"} the ${base.length}-wk average ${money(bt.mean)}`, impact: W.rev - bt.mean });
     }
+    // Day gap: a weekday (weekends skipped) with no lines at all, or with < 35% of that weekday's
+    // usual revenue. Usually a holiday, but it can also mean missing data in the export.
     for (let k = 0; k < 7; k++) {
         const d = W.start + k, dw = dowOf(d);
         if (dw === 0 || dw === 6 || d > G.maxD) continue;
@@ -818,7 +982,8 @@ function findAnomalies(base) {
             out.push({ type: "Day gap", sev: "low", date: d, cust: "", item: "", order: "", detail: `${fmtDow(d)} ${fmtDay(d)} revenue ${money(W.dayRev[k])} vs usual ${money(hm.mean)} for that weekday`, impact: W.dayRev[k] - hm.mean });
         }
     }
-    // regular customers missing this week
+    // Regular customer missing: ordered in ≥ 80% of baseline weeks, averaged ≥ 2× the min $/wk,
+    // and bought nothing this week. Impact = their usual weekly revenue. High if avg ≥ 10× min.
     const ac = G.A.cust;
     for (let k = 0; k < ac.K; k++) {
         const off = k * nW;
@@ -831,14 +996,17 @@ function findAnomalies(base) {
                 detail: `Ordered in ${active} of ${base.length} baseline weeks (avg ${money(mean)}/wk), nothing this week`, impact: -mean });
         }
     }
+    // Sort: severity first, then biggest $ impact (either direction).
     const sevRank = { high: 0, med: 1, low: 2 };
     out.sort((p, q) => sevRank[p.sev] - sevRank[q.sev] || Math.abs(q.impact) - Math.abs(p.impact));
     return out;
 }
 
-/* ---------- rendering ---------- */
-const $ = id => document.getElementById(id);
+/* ---------- rendering ----------
+   Everything below only READS S.view / S.agg and writes HTML. No calculations that change results. */
+const $ = id => document.getElementById(id);   // shorthand for getElementById
 const tip = $("tip");
+// Hover tooltip: positioned next to the mouse and flipped so it never runs off the right/bottom edge.
 function showTip(e, html) {
     tip.innerHTML = html; tip.style.opacity = 1;
     const x = Math.min(e.clientX + 12, window.innerWidth - tip.offsetWidth - 8);
@@ -851,6 +1019,10 @@ function weekLabel(W) { return `${fmtDay(W.start)} – ${fmtDay(W.end)}`; }
 const dimLabel = { short: "Short code", item: "Item ID", cust: "Customer" };
 const dimPlural = { short: "short codes", item: "items", cust: "customers" };
 
+/* Draw every section from S.view. Tables are described as column lists:
+     { k: field name, l: header label, num: right-align, f: format the value, h: custom HTML for the
+       cell (given the whole row), csv: value for CSV export, nocsv: leave out of CSV, key: truncate long text }
+   so adding or removing a column is a one-line change. */
 function renderAll() {
     const V = S.view, G = S.agg, W = V.W;
     $("welcome").hidden = true; $("dash").hidden = false;
@@ -931,6 +1103,10 @@ function renderAll() {
 }
 const trunc = (s, n) => s.length > n ? s.slice(0, n - 1) + "…" : s;
 
+/* Generic table builder used by every table on the page.
+   id: container element; cols: column list (see renderAll); rows: data; onClick(row): optional drill-down.
+   Also remembers cols+rows in S.csv[id] so that table's CSV button exports exactly what's shown.
+   All text goes through esc() so customer/item names can't inject HTML. */
 function table(id, cols, rows, onClick, emptyMsg) {
     S.csv[id] = { cols, rows };
     const el = $(id);
@@ -950,6 +1126,8 @@ function table(id, cols, rows, onClick, emptyMsg) {
     if (onClick) el.querySelectorAll("tr.click").forEach(tr => tr.addEventListener("click", () => onClick(rows[+tr.dataset.i])));
 }
 
+/* CSV download for a table. Numbers are exported raw (not "$1,234") so they stay numeric in Excel.
+   The file is built in memory and saved via a temporary download link. Nothing is uploaded. */
 function downloadCSV(id) {
     const t = S.csv[id]; if (!t) return;
     const cols = t.cols.filter(c => !c.nocsv);
@@ -963,6 +1141,8 @@ function downloadCSV(id) {
     a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
 
+/* Tiny inline trend line (SVG) of the last n weeks ending at week w. The dot marks the selected week.
+   Each sparkline has its own scale. It shows shape (rising/spiky/steady), not size. */
 function spark(arr, w, n) {
     const from = Math.max(0, w - n + 1), vals = Array.from(arr.subarray(from, w + 1));
     const W = 84, H = 22, max = Math.max(...vals, 1);
@@ -973,6 +1153,9 @@ function spark(arr, w, n) {
         (last ? `<circle cx="${last[0]}" cy="${last[1]}" r="2.5" fill="var(--accent)"/>` : "") + "</svg>";
 }
 
+/* KPI tiles across the top. Each tile = label, big value, and comparison lines.
+   avg(f) averages any weekly measure over the baseline weeks. Margin compares in percentage POINTS
+   (40.8% vs 42.8% = -2.0 pts), not percent change. */
 function renderKpis() {
     const V = S.view, W = V.W, G = S.agg;
     const avg = (f) => V.base.length ? V.base.reduce((s, j) => s + f(G.weeks[j]), 0) / V.base.length : 0;
@@ -1005,7 +1188,14 @@ function renderKpis() {
     $("kpis").innerHTML = k.map(x => `<div class="kpi"><div class="lbl">${esc(x.l)}</div><div class="val">${x.v}</div><div class="cmp">${x.c.filter(Boolean).join("<br>")}</div></div>`).join("");
 }
 
-/* Weekly bar chart, generic: weeks[] with value, selected index, rolling avg line */
+/* Weekly bar chart drawn as an SVG string. Used for the main trend and in the drill-down.
+   data[i] = { v: bar value, avg: dashed-line value or null, start/end: day numbers, partial: bool, ... }
+   sel = index of the highlighted (selected) bar.
+   opts: { height, id (keeps hatch pattern ids unique), tip(d) → tooltip HTML, onClick(i),
+           extra: optional per-week values drawn as a blue step line }
+   Layout: m = margins. y() maps a $ value to a pixel row (SVG y grows downward, hence ih - ...).
+   Each week also gets an invisible full-height rectangle ("hit") so hovering anywhere in the
+   column shows the tooltip, not just on the bar itself. */
 function barChart(el, data, sel, opts = {}) {
     const width = Math.max(320, el.clientWidth || 900), height = opts.height || 220;
     const m = { t: 10, r: 10, b: 24, l: 56 };
@@ -1058,15 +1248,19 @@ function barChart(el, data, sel, opts = {}) {
         if (opts.onClick) r.addEventListener("click", () => opts.onClick(+r.dataset.i));
     });
 }
+// SVG path for a bar with rounded top corners (radius r) and a square bottom on the baseline.
 function roundTop(x, y, w, h, r) {
     if (h <= 0) return "";
     r = Math.min(r, h);
     return `M${x},${y + h}V${y + r}Q${x},${y} ${x + r},${y}H${x + w - r}Q${x + w},${y} ${x + w},${y + r}V${y + h}Z`;
 }
+// Round an axis maximum up to a "nice" number (1, 2, 2.5, 5 or 10 × a power of ten), e.g. 1.93M → 2M.
 function niceMax(v) {
     const p = Math.pow(10, Math.floor(Math.log10(v))), f = v / p;
     return (f <= 1 ? 1 : f <= 2 ? 2 : f <= 2.5 ? 2.5 : f <= 5 ? 5 : 10) * p;
 }
+// For each week: average of the n complete weeks BEFORE it (the same baseline the analysis uses).
+// null for partial weeks or when there's too little history (< 4 weeks).
 function rollingAvg(vals, weeks, n) {
     return vals.map((_, i) => {
         if (weeks[i].partial) return null;
@@ -1076,6 +1270,7 @@ function rollingAvg(vals, weeks, n) {
     });
 }
 
+// Main weekly revenue chart. Clicking a bar selects that week and re-runs the analysis.
 function renderTrend() {
     const G = S.agg, vals = G.weeks.map(W => W.rev);
     const av = rollingAvg(vals, G.weeks, S.baseN);
@@ -1093,6 +1288,7 @@ function renderTrend() {
     });
 }
 
+// Anomaly list with one filter chip per type (with counts). Shows at most 500 rows; CSV exports the filtered list.
 function renderAnomalies() {
     const all = S.view.anomalies;
     const types = {};
@@ -1118,6 +1314,7 @@ function renderAnomalies() {
     "No anomalies flagged for this week.");
 }
 
+// "Data checks" panel: whole-file counts collected during parsing (see buildModel).
 function renderDQ() {
     const d = S.model.dq, G = S.agg;
     const rows = [
@@ -1136,6 +1333,7 @@ function renderDQ() {
     $("dq").innerHTML = "<table><tbody>" + rows.map(r => `<tr><td class="muted">${r[0]}</td><td>${r[1]}</td></tr>`).join("") + "</tbody></table>";
 }
 
+// "How this is calculated" panel. Text is built from the current settings so it always matches the numbers shown.
 function renderNotes() {
     const d = S.model.dq;
     const notes = [
@@ -1156,7 +1354,10 @@ function renderNotes() {
     $("notes").innerHTML = notes.map(n => `<li>${n}</li>`).join("");
 }
 
-/* ---------- drill-down ---------- */
+/* ---------- drill-down ----------
+   Opens the pop-up for one item/short code/customer (dim + key id): weekly chart for the whole file,
+   seasonality profile (if the quarterly file is loaded), who bought it / what they bought this week,
+   and the individual sales lines this week (largest first). */
 function openDrill(dim, key) {
     if (key == null || key < 0) return;
     const M = S.model, G = S.agg, a = G.A[dim], nW = G.nW, w = S.week, name = M.names[dim][key];
@@ -1213,16 +1414,22 @@ function openDrill(dim, key) {
 }
 
 /* ---------- control flow ---------- */
+
+// Default selection: the most recent week the file fully covers ("last week" when run mid-week).
 function defaultWeek() {
     const G = S.agg;
     for (let w = G.nW - 1; w >= 0; w--) if (!G.weeks[w].partial) return w;
     return G.nW - 1;
 }
+// Week dropdown, newest first. The year shown is the year the week ENDS in (Dec 29 – Jan 4 → 2026).
 function fillWeekSel() {
     const G = S.agg, sel = $("weekSel");
     sel.innerHTML = G.weeks.map((W, i) => `<option value="${i}">${weekLabel(W)}, ${dayDate(W.end).getUTCFullYear()}${W.partial ? " (partial)" : ""}</option>`).reverse().join("");
     sel.value = S.week;
 }
+/* Main refresh. run(true) re-buckets weeks (needed after the date basis, week start or samples
+   setting changes); run(false) only re-analyzes the selected week (week, baseline, min $, analyze-by).
+   keepWeek=true tries to stay on the same calendar week after re-bucketing instead of jumping back to the default. */
 function run(reAggregate, keepWeek) {
     if (!S.model) return;
     const prevStart = S.agg && S.week != null ? S.agg.weeks[S.week].start : null;
@@ -1242,6 +1449,9 @@ function run(reAggregate, keepWeek) {
     $("status").textContent = `${S.model.fileName} · ${nf0.format(S.model.n)} rows · ${fmtDayY(G.minD)} – ${fmtDayY(G.maxD)}`;
 }
 
+/* Handles a file from either "Choose file" button or drag-and-drop. The file is read locally
+   (file.text()). Nothing is uploaded anywhere. The short pause lets the "Reading file…" overlay
+   paint before the parse briefly blocks the page. */
 async function handleFile(file) {
     if (!file) return;
     $("loading").style.display = "flex";
@@ -1264,6 +1474,7 @@ async function handleFile(file) {
         alert("Could not read that file: " + e.message);
     } finally { $("loading").style.display = "none"; }
 }
+// Parse a sales CSV's text and show the dashboard (also handy from the browser console for testing).
 function loadText(text, name) {
     S.model = buildModel(text, name);
     if (!S.model.n) throw new Error("No usable rows found.");
@@ -1271,6 +1482,8 @@ function loadText(text, name) {
     run(true);
 }
 
+/* ---------- wire up the controls ----------
+   Settings that change how rows are bucketed call run(true, true); the rest call run(false). */
 $("fileInput").addEventListener("change", e => handleFile(e.target.files[0]));
 $("qaInput").addEventListener("change", e => handleFile(e.target.files[0]));
 $("weekSel").addEventListener("change", e => { S.week = +e.target.value; run(false); });
@@ -1291,6 +1504,7 @@ let rT; window.addEventListener("resize", () => { clearTimeout(rT); rT = setTime
 document.addEventListener("dragover", e => e.preventDefault());
 document.addEventListener("drop", e => { e.preventDefault(); const f = e.dataTransfer.files[0]; if (f) handleFile(f); });
 
+// On page open: restore the last quarterly file and sales file from IndexedDB, if any.
 (async () => {
     const qa = await loadModel("qa");
     if (qa && qa.map) { S.qa = qa; qaStatusText(); }
