@@ -200,6 +200,7 @@ pre.notes-text { white-space: pre-wrap; font-family: inherit; font-size: 12px; b
                 <option value="0">All</option>
             </select>
         </label>
+        <label title="Value PO lines whose cost/each is ≥10× the item's normal cost (e.g. a per-case price entered per each) at the item's typical cost"><input type="checkbox" id="fixCost" checked> Fix cost outliers</label>
         <label id="vendorWrap" title="Filters the overview (KPIs, timeline, items, lines)">Vendor <select id="vendorSel"><option value="">All vendors</option></select></label>
         <input type="file" id="fileInput" accept=".csv,text/csv" multiple title="Load one or more CSVs. The page recognizes each file by its columns.">
         <span id="files"></span>
@@ -262,6 +263,11 @@ pre.notes-text { white-space: pre-wrap; font-family: inherit; font-size: 12px; b
         <div class="grid2">
             <div class="panel"><div class="panel-head"><h2>Data checks</h2></div><div class="dq" id="dq"></div></div>
             <div class="panel"><div class="panel-head"><h2>How this is calculated</h2></div><ul class="notes" id="notes"></ul></div>
+        </div>
+
+        <div class="panel">
+            <div class="panel-head"><h2>Cost outliers</h2><span><span class="sub" id="outlierSub"></span> <button data-csv="outliers">CSV</button></span></div>
+            <div class="scroll" id="outliers" style="max-height:420px"></div>
         </div>
     </div>
 
@@ -340,10 +346,12 @@ pre.notes-text { white-space: pre-wrap; font-family: inherit; font-size: 12px; b
 const DAY_MS = 864e5;
 const DB_NAME = "openPoDash";
 const STORE_NAME = "data";
-const CACHE_VERSION = 1;
+const CACHE_VERSION = 2;            // 2: arrival dates use line_expected_date only (older caches are ignored, so files must be reloaded once)
 const ON_TIME_GRACE_DAYS = 7;   // received within 7 days of the PO line's expected date counts as on time
-const RISK_DAYS = 30;           // flag a line when history says it'll arrive ≥30 days after its PO date
+const RISK_DAYS = 30;           // flag a line when history says it'll arrive ≥30 days after its line expected date
 const MIN_LEAD_SAMPLES = { item: 3, style: 3, vendor: 5 };
+const COST_OUTLIER_RATIO = 10;  // cost/each ≥10× the item's reference cost = likely a per-case price entered per each
+const COST_OUTLIER_MIN_EXCESS = 1000;  // ...and only when it overstates the line by ≥ $1,000 (skips small service charges like screen-print setups)
 
 const state = {
     open: null, history: null, items: null,
@@ -358,6 +366,7 @@ const state = {
     spendBasis: "order",      // PO cost panel: "order" (order date) or "arrival" (received / expected date)
     spendGrain: "month",      // PO cost panel bucket: "month", "quarter", "year"
     spendPeriod: null,        // PO cost panel: clicked period (filters the PO table)
+    fixCostOutliers: true,    // value cost-outlier lines at the item's typical cost (see adjustCostOutliers)
     tableSort: {},            // containerId → { col, dir }
     tableExports: {},         // containerId → last rendered table (for CSV + re-sorting)
     today: todayDay()
@@ -512,8 +521,10 @@ function joinNotes(lineNote, headerNote) {
 }
 
 /* Open PO Items → one object per open line.
-   ETA = vessel_expected_date when the line is booked on a vessel (most reliable),
-   else line_expected_date, else hdr_expected_date. */
+   ETA (arrival date) = line_expected_date, always. Header dates are not used.
+   source = "vessel" when the line is booked on a vessel receipt (a status only: the vessel's own
+   date is kept for reference but doesn't change the arrival date), "line" when not, "none" when the
+   line has no expected date. */
 function buildOpenModel(text, fileName, fileDate) {
     const rows = [];
     const checks = { rows: 0, dropped: 0, zeroRemaining: 0, noEta: 0 };
@@ -525,18 +536,18 @@ function buildOpenModel(text, fileName, fileDate) {
         if (qtyRemaining <= 0) { checks.zeroRemaining++; return; }
         let unitSize = parseNumber(field("unit_size"));
         if (!(unitSize > 0)) unitSize = 1;
-        const vesselDay = toDay(field("vessel_expected_date")), lineDay = toDay(field("line_expected_date")), headerDay = toDay(field("hdr_expected_date"));
-        const eta = vesselDay ?? lineDay ?? headerDay;
-        const source = vesselDay != null ? "vessel" : lineDay != null ? "line" : headerDay != null ? "header" : "none";
+        const vesselDay = toDay(field("vessel_expected_date")), lineDay = toDay(field("line_expected_date"));
+        const vesselNo = field("vessel_receipt_number").trim();
+        const eta = lineDay;
+        const source = lineDay == null ? "none" : vesselNo ? "vessel" : "line";
         if (eta == null) checks.noEta++;
         const unitCost = unitCostOf(field);
         rows.push({
             po: field("po_no").trim(), line: field("line_no").trim(), item,
             vendor: field("vendor_name").trim() || "(no vendor)", supplierId: field("supplier_id").trim() || field("vendor_name").trim(),
             orderDay: toDay(field("order_date")),
-            headerShipDay: toDay(field("hdr_expected_ship_date")), headerDay,
             lineShipDay: toDay(field("line_expected_ship_date")), lineDay,
-            vesselNo: field("vessel_receipt_number").trim(), vesselDay,
+            vesselNo, vesselDay,
             eta, source,
             qtyOrdered: parseNumber(field("qty_ordered")) || 0, qtyReceived: parseNumber(field("qty_received")) || 0, qtyRemaining,
             uom: field("unit_of_measure").trim() || "EA", unitSize,
@@ -564,7 +575,7 @@ function buildHistoryModel(text, fileName, fileDate) {
         if (seen.has(lineKey)) { checks.duplicates++; return; }
         seen.add(lineKey);
         const receivedDay = toDay(field("received_date"));
-        const lineDay = toDay(field("line_expected_date")) ?? toDay(field("hdr_expected_date"));
+        const lineDay = toDay(field("line_expected_date"));   // line date only, no header fallback
         const qtyReceived = parseNumber(field("qty_received")) || 0;
         const isReceipt = receivedDay != null && qtyReceived > 0;
         if (isReceipt) {
@@ -643,9 +654,60 @@ function indexData() {
         if (!idx.vendorName.has(row.supplierId)) idx.vendorName.set(row.supplierId, row.vendor);
     }
     if (state.items) for (const info of state.items.rows) addMember(info.item);
+    adjustCostOutliers();
     computeLeadStats();
     buildSearchIndex();
     fillVendorSelect();
+}
+
+/* COST OUTLIERS. Some PO lines carry a per-case price entered as a per-each price, e.g. NW-M2 at
+   $44.00/EA when it's $44 per case of 2,000 ($0.022/ea), which inflates that line ~2,000×.
+   Reference cost per item = the HIGHER of (a) the 25th-percentile cost/each over all its PO lines
+   (needs ≥3 lines) and (b) its moving average cost from All Active Items. The median isn't used
+   because, for NW-M2, most lines are mis-priced. A line is flagged when its cost/each is
+   ≥ COST_OUTLIER_RATIO × the reference AND that overstates the line by ≥ COST_OUTLIER_MIN_EXCESS.
+   When "Fix cost outliers" is on, flagged lines are valued at the item's typical cost (median
+   of its unflagged lines). The entered cost is always kept in originalCost, so this can re-run safely. */
+function adjustCostOutliers() {
+    const idx = state.idx, rows = [];
+    if (state.open) for (const row of state.open.rows) rows.push(row);
+    if (state.history) for (const row of state.history.rows) rows.push(row);
+    for (const row of rows) if (row.originalCost === undefined) row.originalCost = row.unitCost;
+    const costsByItem = new Map();
+    for (const row of rows) if (row.originalCost > 0) pushTo(costsByItem, row.item, row.originalCost);
+    const referenceByItem = new Map();
+    costsByItem.forEach((costs, item) => {
+        costs.sort((a, b) => a - b);
+        const lowerQuartile = costs.length >= 3 ? costs[Math.floor(costs.length * 0.25)] : null;
+        const info = idx.itemInfo.get(item);
+        const references = [lowerQuartile, info && info.avgCost > 0 ? info.avgCost : null].filter(value => value != null);
+        if (references.length) referenceByItem.set(item, Math.max(...references));
+    });
+    const flagged = [], unflaggedCosts = new Map();
+    for (const row of rows) {
+        const reference = referenceByItem.get(row.item);
+        row.costFlag = reference && row.originalCost >= COST_OUTLIER_RATIO * reference
+            && (row.originalCost - reference) * row.qtyOrdered >= COST_OUTLIER_MIN_EXCESS ? { reference, ratio: row.originalCost / reference } : null;
+        if (row.costFlag) flagged.push(row);
+        else if (row.originalCost > 0) pushTo(unflaggedCosts, row.item, row.originalCost);
+    }
+    for (const row of flagged) {
+        const costs = (unflaggedCosts.get(row.item) || []).sort((a, b) => a - b);
+        row.costFlag.typical = costs.length ? costs[costs.length >> 1] : row.costFlag.reference;
+    }
+    for (const row of rows) {
+        row.unitCost = state.fixCostOutliers && row.costFlag ? row.costFlag.typical : row.originalCost;
+        if ("eta" in row) row.value = row.qtyRemaining * row.unitCost;   // open lines carry a stored value
+    }
+    idx.costOutliers = flagged;
+}
+// Cost/each cell with an outlier marker.
+function costHtml(row) {
+    const text = formatCost(row.unitCost);
+    if (!row.costFlag) return text;
+    const title = `Entered ${formatCost(row.originalCost)}/ea, ${Math.round(row.costFlag.ratio)}× this item's reference cost (${formatCost(row.costFlag.reference)}). ` +
+        (state.fixCostOutliers ? `Valued at the typical ${formatCost(row.costFlag.typical)}/ea.` : "Shown as entered (Fix cost outliers is off).");
+    return `${text} <span class="tag warn" title="${escapeHtml(title)}">${state.fixCostOutliers ? "adj" : "outlier"}</span>`;
 }
 
 /* Lead-time / on-time summary of a list of receipt rows. */
@@ -955,17 +1017,16 @@ function statusHtml(line) {
 }
 const statusSortValue = line => line.eta == null ? null : line.eta - state.today;
 function sourceHtml(line) {
-    if (line.source === "vessel") return `<span class="tag ok" title="Booked on vessel receipt ${escapeHtml(line.vesselNo)}">vessel ${escapeHtml(line.vesselNo)}</span>`;
-    if (line.source === "line") return '<span class="tag" title="PO line expected date (not yet on a vessel)">PO date</span>';
-    if (line.source === "header") return '<span class="tag" title="PO header expected date">PO hdr</span>';
+    if (line.source === "vessel") return `<span class="tag ok" title="Booked on vessel receipt ${escapeHtml(line.vesselNo)} (vessel expected ${escapeHtml(formatDayYear(line.vesselDay))}). The ETA shown is the PO line expected date.">vessel ${escapeHtml(line.vesselNo)}</span>`;
+    if (line.source === "line") return '<span class="tag" title="Not booked on a vessel yet. The ETA shown is the PO line expected date.">no vessel</span>';
     return '<span class="tag bad">none</span>';
 }
-const sourceText = line => line.source === "vessel" ? "vessel " + line.vesselNo : line.source === "line" ? "PO line date" : line.source === "header" ? "PO header date" : "none";
+const sourceText = line => line.source === "vessel" ? "vessel " + line.vesselNo : line.source === "line" ? "no vessel" : "no line date";
 function estimateHtml(line) {
     if (!line.est) return '<span class="muted">—</span>';
     const title = `Order date + median lead of ${Math.round(line.est.medianLead)}d (${line.est.basis}, ${line.est.count} receipts)`;
     let flag = "";
-    if (isAtRisk(line)) flag = ` <span class="tag warn" title="History suggests ~${line.riskDays} days later than the PO date">+${line.riskDays}d</span>`;
+    if (isAtRisk(line)) flag = ` <span class="tag warn" title="History suggests ~${line.riskDays} days later than the line expected date">+${line.riskDays}d</span>`;
     return `<span title="${escapeHtml(title)}">${formatDay(line.est.day)}</span>${flag}`;
 }
 const estimateCsv = line => line.est ? isoDay(line.est.day) : "";
@@ -980,7 +1041,7 @@ function overviewLines() {
     return state.open ? state.open.rows.filter(line => !vendor || line.supplierId === vendor) : [];
 }
 /* Timeline buckets for the overview: "Past due" first (if any), then one bar per week/month
-   from the current one to the last ETA. Each bar is split: on a vessel vs PO date only. */
+   from the current one to the last line expected date. Each bar is split: booked on a vessel vs not. */
 function overviewBuckets(lines) {
     const today = state.today, weekly = state.bucket === "week";
     const bucketStartOf = day => weekly ? weekStartOf(day) : monthStartDay(monthIndexOf(day));
@@ -1005,8 +1066,8 @@ function overviewBuckets(lines) {
 }
 const OVERVIEW_SERIES = [
     { name: "Past due", color: "var(--down)" },
-    { name: "On a vessel", color: "var(--accent)" },
-    { name: "PO expected date only", color: "var(--series2)" }
+    { name: "Booked on a vessel", color: "var(--accent)" },
+    { name: "Not on a vessel", color: "var(--series2)" }
 ];
 
 function renderOverview() {
@@ -1033,7 +1094,7 @@ function renderOverview() {
             `${vessels.size} vessels · ${formatQty(onVessel.length)} lines<br>next: ${nextVesselDay != null ? formatDayYear(nextVesselDay) : "—"}`) +
         kpi("Beyond 90 days", formatMoney(value(beyond90)), `${formatQty(beyond90.length)} lines<br>last ETA ${formatDayYear(lines.reduce((max, line) => line.eta != null && line.eta > max ? line.eta : max, today))}`) +
         (state.history ? kpi("Likely late (history)", `<span class="${atRisk.length ? "warn" : ""}">${formatQty(atRisk.length)}</span>`,
-            `lines · ${formatMoney(value(atRisk))}<br>history ETA ≥ ${RISK_DAYS}d after PO date`) : "");
+            `lines · ${formatMoney(value(atRisk))}<br>history ETA ≥ ${RISK_DAYS}d after line date`) : "");
 
     // timeline
     const buckets = overviewBuckets(lines);
@@ -1074,6 +1135,37 @@ function renderOverview() {
 
     renderDataChecks();
     renderNotes();
+    renderOutliers();
+}
+
+/* Every flagged line, open and history, biggest entered value first. Entered value uses the
+   ordered qty, which is the size of the error on the PO. */
+function renderOutliers() {
+    const flagged = state.idx.costOutliers || [];
+    const rows = flagged.map(row => ({
+        row, source: "eta" in row ? "Open PO" : "History", po: row.po, line: row.line, item: row.item, vendor: row.vendor,
+        orderDay: row.orderDay, qty: row.qtyOrdered, uom: row.uom, entered: row.originalCost, typical: row.costFlag.typical,
+        ratio: row.costFlag.ratio, enteredValue: row.qtyOrdered * row.originalCost, adjustedValue: row.qtyOrdered * row.costFlag.typical
+    })).sort((a, b) => b.enteredValue - a.enteredValue);
+    const entered = sumBy(rows, row => row.enteredValue), adjusted = sumBy(rows, row => row.adjustedValue);
+    byId("outlierSub").textContent = rows.length
+        ? `${rows.length} lines · ordered value ${formatMoneyShort(entered)} as entered → ${formatMoneyShort(adjusted)} at typical cost · ${state.fixCostOutliers ? "adjusted in all totals" : "NOT adjusted (Fix cost outliers is off)"}`
+        : "none found";
+    renderTable("outliers", [
+        { field: "source", label: "Source" },
+        { field: "po", label: "PO" },
+        { field: "line", label: "Ln", numeric: true, sort: row => +row.line },
+        { field: "item", label: "Item" },
+        { field: "vendor", label: "Vendor", truncate: true },
+        { field: "orderDay", label: "Ordered", format: formatDayYear, csv: row => row.orderDay == null ? "" : isoDay(row.orderDay), nowrap: true },
+        { field: "qty", label: "Qty ordered", numeric: true, format: formatQty },
+        { field: "uom", label: "UOM" },
+        { field: "entered", label: "Entered cost/ea", numeric: true, format: formatCost },
+        { field: "typical", label: "Typical cost/ea", numeric: true, format: formatCost },
+        { field: "ratio", label: "× typical", numeric: true, format: value => wholeNumberFormat.format(value) + "×" },
+        { field: "enteredValue", label: "Value as entered", numeric: true, format: formatMoney },
+        { field: "adjustedValue", label: "Value adjusted", numeric: true, format: formatMoney }
+    ], rows, { onRowClick: row => select("item", row.item), empty: "No PO lines with a cost/each ≥10× their item's normal cost." });
 }
 
 /* Columns for an open-lines table (overview and item view). */
@@ -1081,7 +1173,7 @@ function openLineColumns({ showItem, cumulative }) {
     return [
         { field: "eta", label: "ETA", format: formatDayYear, csv: line => line.eta == null ? "" : isoDay(line.eta), nowrap: true },
         { label: "Status", sort: statusSortValue, html: statusHtml, csv: line => line.eta == null ? "" : line.eta - state.today, numeric: true },
-        { label: "Date source", sort: sourceText, html: sourceHtml, csv: sourceText },
+        { label: "Vessel", sort: sourceText, html: sourceHtml, csv: sourceText },
         ...(showItem ? [{ field: "item", label: "Item", truncate: true }] : []),
         ...(showItem && state.items ? [{ label: "Description", sort: line => (state.idx.itemInfo.get(line.item) || {}).desc || "",
             html: line => { const desc = (state.idx.itemInfo.get(line.item) || {}).desc || ""; return `<span title="${escapeHtml(desc)}">${escapeHtml(truncateText(desc, 34))}</span>`; },
@@ -1093,7 +1185,7 @@ function openLineColumns({ showItem, cumulative }) {
         { field: "qtyRemaining", label: "Qty", numeric: true, format: formatQty },
         { label: "UOM qty", numeric: true, sort: line => line.qtyRemaining / line.unitSize, html: line => escapeHtml(uomQtyText(line)), csv: uomQtyText },
         ...(cumulative ? [{ field: "cumulative", label: "Cumulative", numeric: true, format: formatQty }] : []),
-        { field: "unitCost", label: "Cost/ea", numeric: true, format: formatCost },
+        { field: "unitCost", label: "Cost/ea", numeric: true, html: costHtml },
         { field: "value", label: "Value", numeric: true, format: formatMoney },
         ...(state.history ? [{ label: "History ETA", sort: line => line.est ? line.est.day : null, html: estimateHtml, csv: estimateCsv, nowrap: true }] : []),
         { label: "Notes", sort: line => line.notes, html: line => line.notes ? `<span class="muted" title="${escapeHtml(line.notes)}">${escapeHtml(truncateText(line.notes.split("\n")[0], 38))}</span>` : "", csv: line => line.notes }
@@ -1182,13 +1274,15 @@ function renderDataChecks() {
         const open = state.open, rows = open.rows, checks = open.checks;
         const pastDue = rows.filter(line => line.eta != null && line.eta < state.today).length;
         const vessel = rows.filter(line => line.source === "vessel").length;
+        const staleVessel = rows.filter(line => line.source === "vessel" && line.vesselDay != null && line.vesselDay - line.eta > 7);
         parts.push(`<b>Open PO file:</b> ${escapeHtml(open.fileName)}${open.fileDate ? " (saved " + formatDayYear(open.fileDate) + ")" : ""}<br>` +
             `${formatQty(checks.rows)} rows read · ${formatQty(rows.length)} open lines used` +
             (checks.zeroRemaining ? ` · ${checks.zeroRemaining} with nothing remaining skipped` : "") +
             (checks.dropped ? ` · <span class="down">${checks.dropped} unreadable rows dropped</span>` : "") + "<br>" +
-            `${formatQty(vessel)} lines dated by vessel ETA, ${formatQty(rows.length - vessel - checks.noEta)} by PO date` +
-            (checks.noEta ? ` · <span class="down">${checks.noEta} with no date (left off the timeline)</span>` : "") + "<br>" +
-            `${formatQty(pastDue)} lines have an ETA before today (${formatDayYear(state.today)}) and are shown as past due`);
+            `Arrival dates are the PO line expected dates · ${formatQty(vessel)} lines booked on a vessel, ${formatQty(rows.length - vessel - checks.noEta)} not` +
+            (checks.noEta ? ` · <span class="down">${checks.noEta} with no line expected date (left off the timeline)</span>` : "") + "<br>" +
+            `${formatQty(pastDue)} lines have a line expected date before today (${formatDayYear(state.today)}) and are shown as past due` +
+            (staleVessel.length ? `<br><span class="warn">${formatQty(staleVessel.length)} vessel-booked lines (${formatMoney(sumBy(staleVessel, line => line.value))}) have a vessel ETA more than 7 days after their line expected date. Those line dates may need updating.</span>` : ""));
     }
     if (state.history) {
         const history = state.history, checks = history.checks;
@@ -1201,17 +1295,25 @@ function renderDataChecks() {
         const missing = state.open ? new Set(state.open.rows.map(line => line.item).filter(item => !state.idx.itemInfo.has(item))) : new Set();
         parts.push(`<b>Items file:</b> ${escapeHtml(state.items.fileName)} · ${formatQty(state.items.rows.length)} items` +
             (missing.size ? `<br>${missing.size} open-PO items not in the items file: ${escapeHtml([...missing].slice(0, 8).join(", "))}${missing.size > 8 ? "…" : ""}` : ""));
-    } else parts.push(`<b>Items file not loaded:</b> styles are guessed by stripping the size from the item id, and there's no on-hand stock.`);
+    }
+    const outliers = state.idx.costOutliers || [];
+    if (outliers.length) {
+        const openCount = outliers.filter(row => "eta" in row).length;
+        parts.push(`<b>Cost outliers:</b> <span class="warn">${outliers.length} PO lines</span> (${openCount} open, ${outliers.length - openCount} history) have a cost/each ≥${COST_OUTLIER_RATIO}× their item's normal cost, most likely a per-case price entered per each. ` +
+            (state.fixCostOutliers ? "They're valued at the item's typical cost everywhere on this page." : `<span class="down">Fix cost outliers is off, so totals include them as entered.</span>`) + " The list is in the Cost outliers table below.");
+    }
+    if (!state.items) parts.push(`<b>Items file not loaded:</b> styles are guessed by stripping the size from the item id, and there's no on-hand stock.`);
     byId("dq").innerHTML = parts.join("<br><br>");
 }
 function renderNotes() {
     byId("notes").innerHTML = [
-        `<b>ETA</b> is the vessel's expected date when the line is booked on a vessel, otherwise the PO line's expected date (then the PO header's). Lines with an ETA before today are <span class="down">past due</span>.`,
+        `<b>ETA / arrival date</b> is always the PO line's expected date (line_expected_date). PO header dates aren't used. Being booked on a vessel is shown as a status (the vessel's own date is in the line details) but doesn't change the date. Lines whose line expected date is before today are <span class="down">past due</span>.`,
         `<b>Value</b> = qty remaining × cost per each, where cost per each = unit_total ÷ qty_ordered. That handles DZ, BX and CS pricing the same way.`,
         `<b>Units</b> are base units (each/pair), the same as qty_remaining. UOM qty divides by unit_size (e.g. 288 → 24 DZ).`,
         `<b>Lead time</b> = received date − order date, over received PO lines in the History window. <b>Slip</b> = received date − the line's expected date. <b>On time</b> means received no more than ${ON_TIME_GRACE_DAYS} days after the expected date.`,
-        `<b>History ETA</b> = order date + median lead time for that item (needs ≥${MIN_LEAD_SAMPLES.item} receipts), else its style (≥${MIN_LEAD_SAMPLES.style}), else its vendor (≥${MIN_LEAD_SAMPLES.vendor}). Lines not yet on a vessel whose History ETA is ≥${RISK_DAYS} days after the PO date are flagged <span class="warn">likely late</span>.`,
+        `<b>History ETA</b> = order date + median lead time for that item (needs ≥${MIN_LEAD_SAMPLES.item} receipts), else its style (≥${MIN_LEAD_SAMPLES.style}), else its vendor (≥${MIN_LEAD_SAMPLES.vendor}). Lines not yet on a vessel whose History ETA is ≥${RISK_DAYS} days after the line expected date are flagged <span class="warn">likely late</span>.`,
         `<b>PO cost by order date</b>: each PO line once, at its order date, for its full ordered cost (received + still on order + not received). Open lines use the Open PO file, and their copies in the history file are skipped. "Not received, not open" means the line closed short, or closed after the history file was exported. <b>By arrival date</b>: received cost at the received date, plus open cost at its ETA (past due shown in the current period). The dashed line is the same period a year earlier. The chart starts at the History window.`,
+        `<b>Cost outliers</b>: a line whose cost/each is ≥${COST_OUTLIER_RATIO}× its item's reference cost is flagged. The reference is the higher of the item's 25th-percentile cost/each across all its PO lines and its moving average cost from All Active Items. Lines that would be overstated by less than ${formatMoney(COST_OUTLIER_MIN_EXCESS)} are ignored. This catches entries like NW-M2 at $44.00/EA, which is really $44 per case of 2,000. With <b>Fix cost outliers</b> on, those lines are valued at the item's typical (median unflagged) cost and marked <span class="tag warn">adj</span>.`,
         `The history export repeats a PO line once per vessel it was booked on. Those repeats are merged so each line counts once.`,
         `<b>Styles</b> use short_code from All Active Items when loaded, otherwise a guess from the item id (519INT-9(L) → 519INT).`
     ].map(text => `<li>${text}</li>`).join("");
@@ -1267,7 +1369,7 @@ function renderItemView() {
     let kpis = kpi("On order", formatQty(openUnits),
         openLines.length ? `${formatMoney(openValue)} · ${uomSummary}<br>${openLines.length} lines · ${new Set(openLines.map(line => line.po)).size} POs` : "Nothing on order");
     kpis += kpi("Next arrival", nextEta != null ? formatDayYear(nextEta) : "—",
-        (nextEta != null ? `${formatQty(sumBy(nextLines, line => line.qtyRemaining))} units in ${nextEta - today}d · ${nextLines.some(line => line.source === "vessel") ? "on vessel " + escapeHtml(nextLines.find(line => line.source === "vessel").vesselNo) : "PO date"}` : "No future ETAs") +
+        (nextEta != null ? `${formatQty(sumBy(nextLines, line => line.qtyRemaining))} units in ${nextEta - today}d · ${nextLines.some(line => line.source === "vessel") ? "on vessel " + escapeHtml(nextLines.find(line => line.source === "vessel").vesselNo) : "no vessel yet"}` : "No future line dates") +
         (pastDue.length ? `<br><span class="down">${formatQty(sumBy(pastDue, line => line.qtyRemaining))} units past due (${pastDue.length} lines)</span>` : ""));
     if (infos.length) {
         const onHand = sumBy(infos, info => info.onHand), allocated = sumBy(infos, info => info.allocated), backordered = sumBy(infos, info => info.backordered);
@@ -1320,7 +1422,7 @@ function renderItemView() {
         { field: "lead", label: "Lead (d)", numeric: true },
         { field: "slip", label: "Slip (d)", numeric: true, html: row => slipHtml(row.slip), csv: row => row.slip },
         { field: "qtyReceived", label: "Qty", numeric: true, format: formatQty },
-        { field: "unitCost", label: "Cost/ea", numeric: true, format: formatCost },
+        { field: "unitCost", label: "Cost/ea", numeric: true, html: costHtml },
         { label: "Value", numeric: true, sort: row => row.qtyReceived * row.unitCost, html: row => formatMoney(row.qtyReceived * row.unitCost), csv: row => row.qtyReceived * row.unitCost }
     ], recent, { empty: state.history ? "No receipts in the History window." : "Load the PO Items Date Range file to see receipt history.", limit: 500 });
 }
@@ -1331,8 +1433,8 @@ function renderItemView() {
 const ITEM_SERIES = [
     { name: "Received", color: "var(--bar)" },
     { name: "Past due", color: "var(--down)" },
-    { name: "On a vessel", color: "var(--accent)" },
-    { name: "PO expected date only", color: "var(--series2)" }
+    { name: "Booked on a vessel", color: "var(--accent)" },
+    { name: "Not on a vessel", color: "var(--series2)" }
 ];
 function renderItemChart(openLines, receipts) {
     const today = state.today, currentMonth = monthIndexOf(today);
@@ -1456,8 +1558,8 @@ const SPEND_SERIES = {
     arrival: [
         { name: "Received", color: "var(--bar)" },
         { name: "Past due", color: "var(--down)" },
-        { name: "On a vessel", color: "var(--accent)" },
-        { name: "PO expected date only", color: "var(--series2)" }
+        { name: "Booked on a vessel", color: "var(--accent)" },
+        { name: "Not on a vessel", color: "var(--series2)" }
     ]
 };
 const GRAINS = {
@@ -1628,16 +1730,18 @@ function openLineDialog(line) {
         ["Vendor", line.vendor + (line.supplierId ? ` (${line.supplierId})` : "")],
         ["PO type / location", `${line.poType || "—"} / ${line.location || "—"}`],
         ["Ordered", formatDayYear(line.orderDay)],
-        ["PO header ship / arrive", `${formatDayYear(line.headerShipDay)} / ${formatDayYear(line.headerDay)}`],
-        ["PO line ship / arrive", `${formatDayYear(line.lineShipDay)} / ${formatDayYear(line.lineDay)}`],
-        ["Vessel", line.vesselNo ? `${line.vesselNo}, expected ${formatDayYear(line.vesselDay)}` : "not booked on a vessel"],
-        ["ETA used", `${formatDayYear(line.eta)} (${sourceText(line)}) · ${statusHtml(line)}`],
+        ["Line expected ship", formatDayYear(line.lineShipDay)],
+        ["Arrival (line expected date)", `${formatDayYear(line.eta)} · ${statusHtml(line)}`],
+        ["Vessel", line.vesselNo ? `${line.vesselNo}, vessel expected ${formatDayYear(line.vesselDay)}` +
+            (line.vesselDay != null && line.eta != null && line.vesselDay - line.eta > 7 ? ` (${line.vesselDay - line.eta}d after the line date)` : "") : "not booked on a vessel"],
         ["Qty ordered / received / remaining", `${formatQty(line.qtyOrdered)} / ${formatQty(line.qtyReceived)} / ${formatQty(line.qtyRemaining)} (${uomQtyText(line)})`],
         ["Cost per each / value", `${formatCost(line.unitCost)} / ${formatMoney(line.value)}`]
     ];
+    if (line.costFlag) pairs.push(["Cost outlier", `Entered ${formatCost(line.originalCost)}/ea, ${Math.round(line.costFlag.ratio)}× the item's reference cost. ` +
+        (state.fixCostOutliers ? `Valued at the typical ${formatCost(line.costFlag.typical)}/ea.` : "Shown as entered.")]);
     if (line.est) pairs.push(["History ETA", `${formatDayYear(line.est.day)}: order date + ${Math.round(line.est.medianLead)}d median lead (${line.est.basis}, ${line.est.count} receipts)` +
-        (isAtRisk(line) ? ` <span class="tag warn">~${line.riskDays}d later than PO date</span>` : "")]);
-    byId("lineKv").innerHTML = pairs.map(([key, value]) => `<div>${escapeHtml(key)}</div><div>${key === "ETA used" || key === "History ETA" ? value : escapeHtml(value)}</div>`).join("");
+        (isAtRisk(line) ? ` <span class="tag warn">~${line.riskDays}d later than the line date</span>` : "")]);
+    byId("lineKv").innerHTML = pairs.map(([key, value]) => `<div>${escapeHtml(key)}</div><div>${key === "Arrival (line expected date)" || key === "History ETA" ? value : escapeHtml(value)}</div>`).join("");
     byId("lineNotes").innerHTML = line.notes ? `<h2 style="margin:14px 0 6px">Expedite notes</h2><pre class="notes-text">${escapeHtml(line.notes)}</pre>` : "";
     byId("lineItemBtn").hidden = state.selection && state.selection.type === "item" && state.selection.key === line.item;
     byId("lineDlg").showModal();
@@ -1772,6 +1876,7 @@ wireSegment("metricSeg", value => { state.metric = value; render(); });
 wireSegment("bucketSeg", value => { state.bucket = value; state.bucketFilter = null; render(); });
 wireSegment("groupSeg", value => { state.ovGroup = value; delete state.tableSort.ovItems; render(); });
 byId("histSel").addEventListener("change", event => { state.historyYears = +event.target.value; if (state.idx) { computeLeadStats(); render(); } });
+byId("fixCost").addEventListener("change", event => { state.fixCostOutliers = event.target.checked; if (state.idx) { indexData(); render(); } });
 byId("vendorSel").addEventListener("change", event => { state.vendorFilter = event.target.value; state.bucketFilter = null; render(); });
 byId("clearBucket").addEventListener("click", () => { state.bucketFilter = null; render(); });
 byId("backBtn").addEventListener("click", () => select(null));
