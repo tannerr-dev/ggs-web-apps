@@ -486,14 +486,18 @@ function parseCSV(text, onRow) {
         fields = [];
     }
 }
+/* Header names are compared lower-cased with spaces/hyphens as underscores, so exports that say
+   "qty remaining" or "Qty-Remaining" match "qty_remaining". */
+const normalizeColumnName = name => name.trim().toLowerCase().replace(/[\s-]+/g, "_");
+
 /* Calls onRecord(field) per data row, where field("column_name") returns that cell ("" if absent).
-   Columns are matched by (lower-cased) name, so column order doesn't matter. */
+   Columns are matched by normalized name, so column order and spelling (spaces vs underscores) don't matter. */
 function readCsv(text, requiredColumns, onRecord) {
     let columnIndex = null;
     parseCSV(text, fields => {
         if (!columnIndex) {
             columnIndex = {};
-            fields.forEach((name, position) => columnIndex[name.trim().toLowerCase()] = position);
+            fields.forEach((name, position) => columnIndex[normalizeColumnName(name)] = position);
             const missing = requiredColumns.filter(name => columnIndex[name] === undefined);
             if (missing.length) throw new Error("Missing required column(s): " + missing.join(", "));
             return;
@@ -1818,8 +1822,8 @@ async function loadFromCache(recordId) {
 }
 
 /* ---------- file loading ----------
-   Each file is routed by its header: history has received_date/complete, the items file has
-   short_code + qty_on_hand, the open PO file has qty_remaining. Nothing is uploaded anywhere. */
+   Each file is routed by its (normalized) header: history has received_date/complete, the items
+   file has short_code, the open PO file has qty_remaining. Nothing is uploaded anywhere. */
 async function handleFiles(fileList) {
     const files = [...fileList];
     if (!files.length) return;
@@ -1831,11 +1835,11 @@ async function handleFiles(fileList) {
             byId("loading").textContent = `Reading ${file.name}…`;
             await new Promise(resolve => setTimeout(resolve, 10));
             const text = await file.text();
-            const header = text.slice(0, 3000).split(/\r?\n/)[0].toLowerCase();
+            const header = text.slice(0, 3000).split(/\r?\n/)[0].split(",").map(normalizeColumnName).join(",");
             const fileDate = file.lastModified ? Math.floor((file.lastModified - new Date(file.lastModified).getTimezoneOffset() * 60000) / DAY_MS) : null;
             if (header.includes("received_date") || header.includes(",complete")) {
                 state.history = buildHistoryModel(text, file.name, fileDate); saveToCache("history", state.history);
-            } else if (header.includes("short_code") && header.includes("qty_on_hand")) {
+            } else if (header.includes("short_code")) {
                 state.items = buildItemsModel(text, file.name, fileDate); saveToCache("items", state.items);
             } else if (header.includes("qty_remaining")) {
                 state.open = buildOpenModel(text, file.name, fileDate); saveToCache("open", state.open);
