@@ -322,6 +322,7 @@ pre.notes-text { white-space: pre-wrap; font-family: inherit; font-size: 12px; b
 <div class="tooltip" id="tip"></div>
 <div class="loading" id="loading">Reading file…</div>
 
+<script src="./assets/lib.js"></script>
 <script>
 "use strict";
 /* ============================================================
@@ -343,10 +344,8 @@ pre.notes-text { white-space: pre-wrap; font-family: inherit; font-size: 12px; b
           so value on order = qty_remaining × that (works for DZ, BX, CS, EA… alike).
    ============================================================ */
 
-const DAY_MS = 864e5;
-const DB_NAME = "openPoDash";
-const STORE_NAME = "data";
 const CACHE_VERSION = 2;            // 2: arrival dates use line_expected_date only (older caches are ignored, so files must be reloaded once)
+const cache = createCache({ dbName: "openPoDash", version: CACHE_VERSION });   // shared IndexedDB helper from assets/lib.js
 const ON_TIME_GRACE_DAYS = 7;   // received within 7 days of the PO line's expected date counts as on time
 const RISK_DAYS = 30;           // flag a line when history says it'll arrive ≥30 days after its line expected date
 const MIN_LEAD_SAMPLES = { item: 3, style: 3, vendor: 5 };
@@ -367,146 +366,17 @@ const state = {
     spendGrain: "month",      // PO cost panel bucket: "month", "quarter", "year"
     spendPeriod: null,        // PO cost panel: clicked period (filters the PO table)
     fixCostOutliers: true,    // value cost-outlier lines at the item's typical cost (see adjustCostOutliers)
-    tableSort: {},            // containerId → { col, dir }
-    tableExports: {},         // containerId → last rendered table (for CSV + re-sorting)
     today: todayDay()
 };
 
 /* ---------- formatting ---------- */
-const wholeNumberFormat = new Intl.NumberFormat("en-US", { maximumFractionDigits: 0 });
-const twoDecimalFormat = new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 });
-const centsFormat = new Intl.NumberFormat("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-const formatMoney = amount => (amount < 0 ? "-$" : "$") + wholeNumberFormat.format(Math.abs(amount));
-const formatMoneyShort = amount => {
-    const absolute = Math.abs(amount), prefix = amount < 0 ? "-$" : "$";
-    if (absolute >= 1e6) return prefix + (absolute / 1e6).toFixed(2) + "M";
-    if (absolute >= 1e4) return prefix + (absolute / 1e3).toFixed(1) + "k";
-    return prefix + wholeNumberFormat.format(absolute);
-};
-const formatQty = value => wholeNumberFormat.format(value);
-const formatQtyShort = value => {
-    const absolute = Math.abs(value);
-    if (absolute >= 1e6) return (value / 1e6).toFixed(2) + "M";
-    if (absolute >= 1e4) return (value / 1e3).toFixed(1) + "k";
-    return wholeNumberFormat.format(value);
-};
 const formatCost = value => !isFinite(value) ? "—" : value < 1 ? "$" + value.toFixed(3) : "$" + centsFormat.format(value);
-const formatPct = fraction => fraction == null || !isFinite(fraction) ? "—" : (fraction * 100).toFixed(0) + "%";
-const formatChange = fraction => fraction == null || !isFinite(fraction) ? "—" : (fraction >= 0 ? "+" : "") + (fraction * 100).toFixed(Math.abs(fraction) < 0.1 ? 1 : 0) + "%";
 const metricFormat = () => state.metric === "value" ? formatMoney : formatQty;
 const metricFormatShort = () => state.metric === "value" ? formatMoneyShort : formatQtyShort;
 const metricLabel = () => state.metric === "value" ? "$ value" : "units";
-const HTML_ENTITIES = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
-const escapeHtml = text => String(text ?? "").replace(/[&<>"']/g, character => HTML_ENTITIES[character]);
-const truncateText = (text, maxLength) => text.length > maxLength ? text.slice(0, maxLength - 1) + "…" : text;
-const dayToDate = dayNumber => new Date(dayNumber * DAY_MS);
-const formatDay = day => day == null ? "—" : dayToDate(day).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
-const formatDayYear = day => day == null ? "—" : dayToDate(day).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric", timeZone: "UTC" });
-const formatMonth = day => { const date = dayToDate(day); return date.toLocaleDateString("en-US", { month: "short", timeZone: "UTC" }) + " '" + String(date.getUTCFullYear()).slice(2); };
-const isoDay = day => dayToDate(day).toISOString().slice(0, 10);
-const weekdayOf = day => ((day + 4) % 7 + 7) % 7;                    // 0 = Sunday
 const weekStartOf = day => day - ((weekdayOf(day) - 1 + 7) % 7);     // Monday-start weeks
-const monthIndexOf = day => { const date = dayToDate(day); return date.getUTCFullYear() * 12 + date.getUTCMonth(); };
-const monthStartDay = monthIndex => Math.floor(Date.UTC(Math.floor(monthIndex / 12), monthIndex % 12, 1) / DAY_MS);
-function todayDay() { const now = new Date(); return Math.floor(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()) / DAY_MS); }
-const sumBy = (list, getValue) => { let total = 0; for (const entry of list) total += getValue(entry); return total; };
-const byId = id => document.getElementById(id);
 
-/* ---------- parsing ---------- */
-
-/* "2026-12-07", "12/7/26" or "12/7/2026" → day number; null when blank/invalid. */
-function toDay(text) {
-    if (text == null) return null;
-    text = String(text).trim();
-    if (!text) return null;
-    let year, month, day;
-    if (text.includes("/")) {
-        const parts = text.split(/[\/\s]/);
-        month = +parts[0]; day = +parts[1]; year = +parts[2];
-        if (year < 100) year += 2000;
-    } else if (/^\d{4}-\d{1,2}-\d{1,2}/.test(text)) {
-        const parts = text.slice(0, 10).split("-");
-        year = +parts[0]; month = +parts[1]; day = +parts[2];
-    } else return null;
-    if (!(year > 1990 && month >= 1 && month <= 12 && day >= 1 && day <= 31)) return null;
-    return Math.floor(Date.UTC(year, month - 1, day) / DAY_MS);
-}
-function parseNumber(text) {
-    if (text == null) return NaN;
-    text = String(text).trim();
-    if (!text) return NaN;
-    let isNegative = false;
-    if (text[0] === "(" && text.endsWith(")")) { isNegative = true; text = text.slice(1, -1); }
-    const value = Number(text.replace(/[$,\s]/g, ""));
-    return isNegative ? -value : value;
-}
-
-/* Streaming CSV parser (same as weekly_sales.html): quoted fields may hold commas/newlines; "" = literal quote. */
-function parseCSV(text, onRow) {
-    const QUOTE = 34, COMMA = 44, LINE_FEED = 10, CARRIAGE_RETURN = 13, BYTE_ORDER_MARK = 0xFEFF;
-    const textLength = text.length;
-    let position = text.charCodeAt(0) === BYTE_ORDER_MARK ? 1 : 0;
-    let fields = [];
-    while (position < textLength) {
-        let charCode = text.charCodeAt(position);
-        if (charCode === QUOTE) {
-            let segmentStart = position + 1, value = "";
-            for (;;) {
-                const quotePosition = text.indexOf('"', segmentStart);
-                if (quotePosition < 0) { value += text.slice(segmentStart); position = textLength; break; }
-                value += text.slice(segmentStart, quotePosition);
-                if (text.charCodeAt(quotePosition + 1) === QUOTE) { value += '"'; segmentStart = quotePosition + 2; }
-                else { position = quotePosition + 1; break; }
-            }
-            fields.push(value);
-            while (position < textLength) {
-                charCode = text.charCodeAt(position);
-                if (charCode === COMMA || charCode === LINE_FEED || charCode === CARRIAGE_RETURN) break;
-                position++;
-            }
-        } else {
-            let fieldEnd = position;
-            while (fieldEnd < textLength) {
-                charCode = text.charCodeAt(fieldEnd);
-                if (charCode === COMMA || charCode === LINE_FEED || charCode === CARRIAGE_RETURN) break;
-                fieldEnd++;
-            }
-            fields.push(text.slice(position, fieldEnd));
-            position = fieldEnd;
-        }
-        if (position >= textLength) { onRow(fields); return; }
-        charCode = text.charCodeAt(position);
-        if (charCode === COMMA) {
-            position++;
-            if (position >= textLength) { fields.push(""); onRow(fields); return; }
-            continue;
-        }
-        if (charCode === CARRIAGE_RETURN && text.charCodeAt(position + 1) === LINE_FEED) position += 2; else position++;
-        onRow(fields);
-        fields = [];
-    }
-}
-/* Header names are compared lower-cased with spaces/hyphens as underscores, so exports that say
-   "qty remaining" or "Qty-Remaining" match "qty_remaining". */
-const normalizeColumnName = name => name.trim().toLowerCase().replace(/[\s-]+/g, "_");
-
-/* Calls onRecord(field) per data row, where field("column_name") returns that cell ("" if absent).
-   Columns are matched by normalized name, so column order and spelling (spaces vs underscores) don't matter. */
-function readCsv(text, requiredColumns, onRecord) {
-    let columnIndex = null;
-    parseCSV(text, fields => {
-        if (!columnIndex) {
-            columnIndex = {};
-            fields.forEach((name, position) => columnIndex[normalizeColumnName(name)] = position);
-            const missing = requiredColumns.filter(name => columnIndex[name] === undefined);
-            if (missing.length) throw new Error("Missing required column(s): " + missing.join(", "));
-            return;
-        }
-        if (fields.length === 1 && fields[0] === "") return;
-        onRecord(name => columnIndex[name] === undefined ? "" : (fields[columnIndex[name]] ?? ""));
-    });
-    if (!columnIndex) throw new Error("File is empty.");
-}
+/* ---------- parsing (toDay / parseNumber / parseCSV / readCsv are in assets/lib.js) ---------- */
 // Cost per base unit. unit_total = unit_quantity × unit_price covers the whole qty_ordered,
 // so dividing by qty_ordered is right whatever the UOM / pricing unit is.
 function unitCostOf(field) {
@@ -851,163 +721,12 @@ function applyHash() {
 }
 
 /* ---------- tooltip / tables / charts ---------- */
-const tooltipElement = byId("tip");
-function showTooltip(event, html) {
-    tooltipElement.innerHTML = html;
-    tooltipElement.style.opacity = 1;
-    const left = Math.min(event.clientX + 12, window.innerWidth - tooltipElement.offsetWidth - 8);
-    const top = event.clientY + 14 + tooltipElement.offsetHeight > window.innerHeight
-        ? event.clientY - tooltipElement.offsetHeight - 10 : event.clientY + 14;
-    tooltipElement.style.left = left + "px";
-    tooltipElement.style.top = top + "px";
-}
-const hideTooltip = () => tooltipElement.style.opacity = 0;
-
-/* Generic table. Columns: { field, label, numeric, format(value), html(entry), csv(entry), sort(entry),
-   noCsv, truncate, nowrap }. Click a header to sort (click again to reverse); blanks always sort last.
-   Remembers what it drew so the CSV button exports exactly the rows shown, in the order shown. */
-function renderTable(containerId, columns, rows, options = {}) {
-    state.tableExports[containerId] = { columns, rows, options };
-    const container = byId(containerId);
-    if (!rows.length) { container.innerHTML = `<div class="empty">${escapeHtml(options.empty || "Nothing to show.")}</div>`; state.tableExports[containerId].shown = []; return; }
-    const sort = state.tableSort[containerId];
-    let shown = rows;
-    if (sort && columns[sort.col]) {
-        const column = columns[sort.col], valueOf = column.sort || (entry => entry[column.field]);
-        const withValue = [], blank = [];
-        for (const entry of rows) { const value = valueOf(entry); (value == null || value === "" || (typeof value === "number" && !isFinite(value)) ? blank : withValue).push([value, entry]); }
-        withValue.sort((a, b) => (typeof a[0] === "number" && typeof b[0] === "number" ? a[0] - b[0] : String(a[0]).localeCompare(String(b[0]))) * sort.dir);
-        shown = withValue.map(pair => pair[1]).concat(blank.map(pair => pair[1]));
-    }
-    state.tableExports[containerId].shown = shown;
-    const limit = options.limit || Infinity;
-    let html = "<table><thead><tr>" + columns.map((column, position) => {
-        const sortable = column.field || column.sort;
-        const arrow = sort && sort.col === position ? (sort.dir > 0 ? " ▲" : " ▼") : "";
-        return `<th class="${column.numeric ? "num " : ""}${sortable ? "sortable" : ""}" data-c="${position}">${escapeHtml(column.label)}${arrow}</th>`;
-    }).join("") + "</tr></thead><tbody>";
-    shown.slice(0, limit).forEach((entry, rowPosition) => {
-        const highlight = options.highlight && options.highlight(entry) ? " hl" : "";
-        html += `<tr class="${options.onRowClick ? "click" : ""}${highlight}" data-i="${rowPosition}">` + columns.map(column => {
-            let cellHtml;
-            if (column.html) cellHtml = column.html(entry);
-            else { const rawValue = entry[column.field]; cellHtml = escapeHtml(column.format ? column.format(rawValue) : rawValue); }
-            const cssClass = (column.numeric ? "num " : "") + (column.truncate ? "key " : "") + (column.nowrap ? "nowrap" : "");
-            const title = column.truncate ? ` title="${escapeHtml(entry[column.field])}"` : "";
-            return `<td class="${cssClass}"${title}>${cellHtml}</td>`;
-        }).join("") + "</tr>";
-    });
-    html += "</tbody></table>";
-    if (shown.length > limit) html += `<div class="empty">Showing ${formatQty(limit)} of ${formatQty(shown.length)} rows. CSV has all of them.</div>`;
-    container.innerHTML = html;
-    container.querySelectorAll("th.sortable").forEach(header => header.addEventListener("click", () => {
-        const position = +header.dataset.c, current = state.tableSort[containerId];
-        state.tableSort[containerId] = current && current.col === position ? { col: position, dir: -current.dir }
-            : { col: position, dir: columns[position].numeric ? -1 : 1 };
-        const saved = state.tableExports[containerId];
-        renderTable(containerId, saved.columns, saved.rows, saved.options);
-    }));
-    if (options.onRowClick) container.querySelectorAll("tr.click").forEach(tableRow =>
-        tableRow.addEventListener("click", () => options.onRowClick(shown[+tableRow.dataset.i])));
-}
-function downloadTableCsv(containerId) {
-    const tableExport = state.tableExports[containerId];
-    if (!tableExport || !tableExport.shown) return;
-    const columns = tableExport.columns.filter(column => !column.noCsv);
-    const csvQuote = value => { const text = String(value ?? ""); return /[",\n]/.test(text) ? '"' + text.replace(/"/g, '""') + '"' : text; };
-    const exportValue = (column, entry) => {
-        if (column.csv) return column.csv(entry);
-        const rawValue = entry[column.field];
-        if (typeof rawValue === "number") return rawValue;
-        return column.format ? column.format(rawValue) : rawValue;
-    };
-    const csvLines = [columns.map(column => csvQuote(column.label)).join(",")];
-    for (const entry of tableExport.shown) csvLines.push(columns.map(column => csvQuote(exportValue(column, entry))).join(","));
-    const blob = new Blob([csvLines.join("\n")], { type: "text/csv" });
-    const downloadLink = document.createElement("a");
-    downloadLink.href = URL.createObjectURL(blob);
+/* renderTable, showTooltip, stackedBarChart, legendHtml … are in assets/lib.js. */
+// CSV button handler: file name = table + current selection + today.
+function exportTableCsv(containerId) {
     const selectionPart = state.selection ? "_" + state.selection.key.replace(/[^\w.-]+/g, "_") : "";
-    downloadLink.download = `${containerId}${selectionPart}_${isoDay(state.today)}.csv`;
-    downloadLink.click();
-    setTimeout(() => URL.revokeObjectURL(downloadLink.href), 1000);
+    downloadTableCsv(containerId, `${containerId}${selectionPart}_${isoDay(state.today)}.csv`);
 }
-function roundedTopBarPath(x, y, width, height, radius) {
-    if (height <= 0) return "";
-    radius = Math.min(radius, height);
-    return `M${x},${y + height}V${y + radius}Q${x},${y} ${x + radius},${y}H${x + width - radius}Q${x + width},${y} ${x + width},${y + radius}V${y + height}Z`;
-}
-function niceCeiling(value) {
-    const magnitude = Math.pow(10, Math.floor(Math.log10(value))), leading = value / magnitude;
-    return (leading <= 1 ? 1 : leading <= 2 ? 2 : leading <= 2.5 ? 2.5 : leading <= 5 ? 5 : 10) * magnitude;
-}
-
-/* Stacked bar chart (SVG).
-   buckets: [{ label, segments: [value per series], line?: number }]
-   series:  [{ name, color }]
-   options: { height, axisFormat, tooltip(bucket, index), onClick(index), selectedIndex,
-              marker: { index, fraction, label } (dashed vertical "today" line) } */
-function stackedBarChart(container, buckets, series, options = {}) {
-    const width = Math.max(320, container.clientWidth || 900), height = options.height || 240;
-    const margin = { top: 16, right: 12, bottom: 24, left: 62 };
-    const plotWidth = width - margin.left - margin.right, plotHeight = height - margin.top - margin.bottom;
-    if (!buckets.length) { container.innerHTML = `<div class="empty">Nothing to chart.</div>`; return; }
-    const totals = buckets.map(bucket => bucket.segments.reduce((sum, value) => sum + Math.max(0, value), 0));
-    const lineValues = buckets.map(bucket => bucket.line).filter(value => value != null);
-    const axisMax = niceCeiling(Math.max(1, ...totals, ...lineValues));
-    const yPixel = value => margin.top + plotHeight - (value / axisMax) * plotHeight;
-    const slotWidth = plotWidth / buckets.length, barGap = Math.min(4, slotWidth * 0.25);
-    const axisFormat = options.axisFormat || formatQtyShort;
-    let svg = `<svg width="${width}" height="${height}" style="display:block">`;
-    for (let gridStep = 0; gridStep <= 4; gridStep++) {
-        const gridValue = axisMax * gridStep / 4, gridY = yPixel(gridValue);
-        svg += `<line x1="${margin.left}" x2="${width - margin.right}" y1="${gridY}" y2="${gridY}" stroke="var(--grid)"/>`;
-        svg += `<text x="${margin.left - 6}" y="${gridY + 4}" text-anchor="end">${axisFormat(gridValue)}</text>`;
-    }
-    const labelEvery = Math.ceil(buckets.length / Math.max(3, Math.floor(plotWidth / 62)));
-    buckets.forEach((bucket, bucketIndex) => {
-        const slotX = margin.left + bucketIndex * slotWidth;
-        if (bucketIndex === options.selectedIndex) svg += `<rect x="${slotX}" y="${margin.top}" width="${slotWidth}" height="${plotHeight}" fill="var(--grid)"/>`;
-        const barX = slotX + barGap / 2, barWidth = Math.max(1, slotWidth - barGap);
-        let topSegment = -1;
-        bucket.segments.forEach((value, segmentIndex) => { if (value > 0) topSegment = segmentIndex; });
-        let stacked = 0;
-        bucket.segments.forEach((value, segmentIndex) => {
-            if (!(value > 0)) return;
-            const segmentTop = yPixel(stacked + value), segmentBottom = yPixel(stacked);
-            const color = series[segmentIndex].color;
-            svg += segmentIndex === topSegment
-                ? `<path d="${roundedTopBarPath(barX, segmentTop, barWidth, segmentBottom - segmentTop, Math.min(3, barWidth / 2))}" fill="${color}"/>`
-                : `<rect x="${barX}" y="${segmentTop}" width="${barWidth}" height="${Math.max(0, segmentBottom - segmentTop)}" fill="${color}"/>`;
-            stacked += value;
-        });
-        if (bucketIndex % labelEvery === 0) svg += `<text x="${slotX + slotWidth / 2}" y="${height - 6}" text-anchor="middle">${escapeHtml(bucket.label)}</text>`;
-        svg += `<rect class="hit" data-i="${bucketIndex}" x="${slotX}" y="${margin.top}" width="${slotWidth}" height="${plotHeight}" fill="transparent" style="cursor:${options.onClick ? "pointer" : "default"}"/>`;
-    });
-    let linePath = "", penDown = false;
-    buckets.forEach((bucket, bucketIndex) => {
-        if (bucket.line == null) { penDown = false; return; }
-        const pointX = margin.left + bucketIndex * slotWidth + slotWidth / 2, pointY = yPixel(bucket.line);
-        linePath += (penDown ? "L" : "M") + pointX.toFixed(1) + "," + pointY.toFixed(1);
-        penDown = true;
-    });
-    if (linePath) svg += `<path d="${linePath}" fill="none" stroke="var(--fg)" stroke-width="2" stroke-dasharray="5 3" opacity=".75" pointer-events="none"/>`;
-    if (options.marker) {
-        const markerX = margin.left + (options.marker.index + options.marker.fraction) * slotWidth;
-        svg += `<line x1="${markerX}" x2="${markerX}" y1="${margin.top - 4}" y2="${margin.top + plotHeight}" stroke="var(--fg)" stroke-dasharray="2 3" opacity=".7" pointer-events="none"/>`;
-        svg += `<text x="${markerX + 4}" y="${margin.top + 6}" style="fill:var(--fg)">${escapeHtml(options.marker.label || "today")}</text>`;
-    }
-    svg += "</svg>";
-    container.innerHTML = svg;
-    container.querySelectorAll(".hit").forEach(hitArea => {
-        const bucketIndex = +hitArea.dataset.i;
-        if (options.tooltip) {
-            hitArea.addEventListener("mousemove", event => showTooltip(event, options.tooltip(buckets[bucketIndex], bucketIndex)));
-            hitArea.addEventListener("mouseleave", hideTooltip);
-        }
-        if (options.onClick) hitArea.addEventListener("click", () => options.onClick(bucketIndex));
-    });
-}
-const legendHtml = (series, extra = "") => series.map(entry => `<span><i class="sw" style="background:${entry.color}"></i>${escapeHtml(entry.name)}</span>`).join("") + extra;
 
 /* ---------- shared cell helpers ---------- */
 const metricOfLine = line => state.metric === "value" ? line.value : line.qtyRemaining;
@@ -1021,7 +740,7 @@ function statusHtml(line) {
 }
 const statusSortValue = line => line.eta == null ? null : line.eta - state.today;
 function sourceHtml(line) {
-    if (line.source === "vessel") return `<span class="tag ok" title="Booked on vessel receipt ${escapeHtml(line.vesselNo)} (vessel expected ${escapeHtml(formatDayYear(line.vesselDay))}). The ETA shown is the PO line expected date.">vessel ${escapeHtml(line.vesselNo)}</span>`;
+    if (line.source === "vessel") return `<span class="tag ok" title="Booked on vessel receipt ${escapeHtml(line.vesselNo)} (vessel expected ${escapeHtml(formatDayWithYear(line.vesselDay))}). The ETA shown is the PO line expected date.">vessel ${escapeHtml(line.vesselNo)}</span>`;
     if (line.source === "line") return '<span class="tag" title="Not booked on a vessel yet. The ETA shown is the PO line expected date.">no vessel</span>';
     return '<span class="tag bad">none</span>';
 }
@@ -1095,8 +814,8 @@ function renderOverview() {
         kpi("Arriving next 30 days", formatMoney(value(next30)),
             `${formatQty(next30.length)} lines · ${formatQty(units(next30))} units<br>31–90 days: ${formatMoney(value(next31to90))}`) +
         kpi("On vessels", formatMoney(value(onVessel)),
-            `${vessels.size} vessels · ${formatQty(onVessel.length)} lines<br>next: ${nextVesselDay != null ? formatDayYear(nextVesselDay) : "—"}`) +
-        kpi("Beyond 90 days", formatMoney(value(beyond90)), `${formatQty(beyond90.length)} lines<br>last ETA ${formatDayYear(lines.reduce((max, line) => line.eta != null && line.eta > max ? line.eta : max, today))}`) +
+            `${vessels.size} vessels · ${formatQty(onVessel.length)} lines<br>next: ${nextVesselDay != null ? formatDayWithYear(nextVesselDay) : "—"}`) +
+        kpi("Beyond 90 days", formatMoney(value(beyond90)), `${formatQty(beyond90.length)} lines<br>last ETA ${formatDayWithYear(lines.reduce((max, line) => line.eta != null && line.eta > max ? line.eta : max, today))}`) +
         (state.history ? kpi("Likely late (history)", `<span class="${atRisk.length ? "warn" : ""}">${formatQty(atRisk.length)}</span>`,
             `lines · ${formatMoney(value(atRisk))}<br>history ETA ≥ ${RISK_DAYS}d after line date`) : "");
 
@@ -1111,7 +830,7 @@ function renderOverview() {
         marker: buckets[firstFuture] ? { index: firstFuture, fraction: (today - buckets[firstFuture].start) / (buckets[firstFuture].end - buckets[firstFuture].start + 1) } : null,
         tooltip: bucket => {
             const format = metricFormat(), total = bucket.segments.reduce((sum, value) => sum + value, 0);
-            const title = bucket.key === "past" ? "Past due" : state.bucket === "week" ? `Week of ${formatDayYear(bucket.start)}` : formatMonth(bucket.start);
+            const title = bucket.key === "past" ? "Past due" : state.bucket === "week" ? `Week of ${formatDayWithYear(bucket.start)}` : formatMonth(bucket.start);
             return `<b>${title}</b><br>Total ${format(total)} · ${bucket.lines.length} lines` +
                 OVERVIEW_SERIES.map((entry, position) => bucket.segments[position] > 0 ? `<br><i class="sw" style="background:${entry.color}"></i> ${entry.name}: ${format(bucket.segments[position])}` : "").join("") +
                 `<br>${new Set(bucket.lines.map(line => line.item)).size} items · ${new Set(bucket.lines.map(line => line.po)).size} POs`;
@@ -1131,7 +850,7 @@ function renderOverview() {
     const selectedBucket = selectedIndex >= 0 ? buckets[selectedIndex] : null;
     const tableLines = (selectedBucket ? selectedBucket.lines : lines).slice().sort((a, b) => (a.eta ?? Infinity) - (b.eta ?? Infinity));
     byId("ovLinesTitle").textContent = selectedBucket
-        ? (selectedBucket.key === "past" ? "Past-due lines" : state.bucket === "week" ? `Lines arriving week of ${formatDayYear(selectedBucket.start)}` : `Lines arriving in ${formatMonth(selectedBucket.start)}`)
+        ? (selectedBucket.key === "past" ? "Past-due lines" : state.bucket === "week" ? `Lines arriving week of ${formatDayWithYear(selectedBucket.start)}` : `Lines arriving in ${formatMonth(selectedBucket.start)}`)
         : "All open lines";
     byId("ovLinesSub").textContent = `${formatQty(tableLines.length)} lines · ${formatMoney(value(tableLines))} · click a line for the item`;
     byId("clearBucket").hidden = !selectedBucket;
@@ -1161,7 +880,7 @@ function renderOutliers() {
         { field: "line", label: "Ln", numeric: true, sort: row => +row.line },
         { field: "item", label: "Item" },
         { field: "vendor", label: "Vendor", truncate: true },
-        { field: "orderDay", label: "Ordered", format: formatDayYear, csv: row => row.orderDay == null ? "" : isoDay(row.orderDay), nowrap: true },
+        { field: "orderDay", label: "Ordered", format: formatDayWithYear, csv: row => row.orderDay == null ? "" : isoDay(row.orderDay), nowrap: true },
         { field: "qty", label: "Qty ordered", numeric: true, format: formatQty },
         { field: "uom", label: "UOM" },
         { field: "entered", label: "Entered cost/ea", numeric: true, format: formatCost },
@@ -1175,7 +894,7 @@ function renderOutliers() {
 /* Columns for an open-lines table (overview and item view). */
 function openLineColumns({ showItem, cumulative }) {
     return [
-        { field: "eta", label: "ETA", format: formatDayYear, csv: line => line.eta == null ? "" : isoDay(line.eta), nowrap: true },
+        { field: "eta", label: "ETA", format: formatDayWithYear, csv: line => line.eta == null ? "" : isoDay(line.eta), nowrap: true },
         { label: "Status", sort: statusSortValue, html: statusHtml, csv: line => line.eta == null ? "" : line.eta - state.today, numeric: true },
         { label: "Vessel", sort: sourceText, html: sourceHtml, csv: sourceText },
         ...(showItem ? [{ field: "item", label: "Item", truncate: true }] : []),
@@ -1185,7 +904,7 @@ function openLineColumns({ showItem, cumulative }) {
         { field: "po", label: "PO" },
         { field: "line", label: "Ln", numeric: true, sort: line => +line.line },
         { field: "vendor", label: "Vendor", truncate: true },
-        { field: "orderDay", label: "Ordered", format: formatDayYear, csv: line => line.orderDay == null ? "" : isoDay(line.orderDay), nowrap: true },
+        { field: "orderDay", label: "Ordered", format: formatDayWithYear, csv: line => line.orderDay == null ? "" : isoDay(line.orderDay), nowrap: true },
         { field: "qtyRemaining", label: "Qty", numeric: true, format: formatQty },
         { label: "UOM qty", numeric: true, sort: line => line.qtyRemaining / line.unitSize, html: line => escapeHtml(uomQtyText(line)), csv: uomQtyText },
         ...(cumulative ? [{ field: "cumulative", label: "Cumulative", numeric: true, format: formatQty }] : []),
@@ -1279,20 +998,20 @@ function renderDataChecks() {
         const pastDue = rows.filter(line => line.eta != null && line.eta < state.today).length;
         const vessel = rows.filter(line => line.source === "vessel").length;
         const staleVessel = rows.filter(line => line.source === "vessel" && line.vesselDay != null && line.vesselDay - line.eta > 7);
-        parts.push(`<b>Open PO file:</b> ${escapeHtml(open.fileName)}${open.fileDate ? " (saved " + formatDayYear(open.fileDate) + ")" : ""}<br>` +
+        parts.push(`<b>Open PO file:</b> ${escapeHtml(open.fileName)}${open.fileDate ? " (saved " + formatDayWithYear(open.fileDate) + ")" : ""}<br>` +
             `${formatQty(checks.rows)} rows read · ${formatQty(rows.length)} open lines used` +
             (checks.zeroRemaining ? ` · ${checks.zeroRemaining} with nothing remaining skipped` : "") +
             (checks.dropped ? ` · <span class="down">${checks.dropped} unreadable rows dropped</span>` : "") + "<br>" +
             `Arrival dates are the PO line expected dates · ${formatQty(vessel)} lines booked on a vessel, ${formatQty(rows.length - vessel - checks.noEta)} not` +
             (checks.noEta ? ` · <span class="down">${checks.noEta} with no line expected date (left off the timeline)</span>` : "") + "<br>" +
-            `${formatQty(pastDue)} lines have a line expected date before today (${formatDayYear(state.today)}) and are shown as past due` +
+            `${formatQty(pastDue)} lines have a line expected date before today (${formatDayWithYear(state.today)}) and are shown as past due` +
             (staleVessel.length ? `<br><span class="warn">${formatQty(staleVessel.length)} vessel-booked lines (${formatMoney(sumBy(staleVessel, line => line.value))}) have a vessel ETA more than 7 days after their line expected date. Those line dates may need updating.</span>` : ""));
     }
     if (state.history) {
         const history = state.history, checks = history.checks;
         parts.push(`<b>History file:</b> ${escapeHtml(history.fileName)}<br>` +
             `${formatQty(checks.rows)} rows → ${formatQty(history.rows.length)} PO lines (${formatQty(checks.duplicates)} repeat rows merged: one row per vessel booking)<br>` +
-            `orders ${formatDayYear(checks.firstOrder)} – ${formatDayYear(checks.lastOrder)} · ${formatQty(checks.receipts)} received lines, latest ${formatDayYear(checks.lastReceived)}` +
+            `orders ${formatDayWithYear(checks.firstOrder)} – ${formatDayWithYear(checks.lastOrder)} · ${formatQty(checks.receipts)} received lines, latest ${formatDayWithYear(checks.lastReceived)}` +
             (state.open && checks.lastOrder != null && state.today - checks.lastOrder > 21 ? `<br><span class="warn">History file ends ${state.today - checks.lastOrder} days ago. Recent receipts may be missing.</span>` : ""));
     }
     if (state.items) {
@@ -1372,7 +1091,7 @@ function renderItemView() {
     }).join(" + ");
     let kpis = kpi("On order", formatQty(openUnits),
         openLines.length ? `${formatMoney(openValue)} · ${uomSummary}<br>${openLines.length} lines · ${new Set(openLines.map(line => line.po)).size} POs` : "Nothing on order");
-    kpis += kpi("Next arrival", nextEta != null ? formatDayYear(nextEta) : "—",
+    kpis += kpi("Next arrival", nextEta != null ? formatDayWithYear(nextEta) : "—",
         (nextEta != null ? `${formatQty(sumBy(nextLines, line => line.qtyRemaining))} units in ${nextEta - today}d · ${nextLines.some(line => line.source === "vessel") ? "on vessel " + escapeHtml(nextLines.find(line => line.source === "vessel").vesselNo) : "no vessel yet"}` : "No future line dates") +
         (pastDue.length ? `<br><span class="down">${formatQty(sumBy(pastDue, line => line.qtyRemaining))} units past due (${pastDue.length} lines)</span>` : ""));
     if (infos.length) {
@@ -1396,7 +1115,7 @@ function renderItemView() {
             const change = lastReceipt && openAvgCost != null && lastReceipt.unitCost > 0 ? openAvgCost / lastReceipt.unitCost - 1 : null;
             kpis += kpi("Cost per each", openAvgCost != null ? formatCost(openAvgCost) : formatCost(lastReceipt.unitCost),
                 (openAvgCost != null ? "open POs (weighted avg)" : "last received") +
-                (lastReceipt && openAvgCost != null ? `<br>last received ${formatCost(lastReceipt.unitCost)} (${formatDay(lastReceipt.receivedDay)}) · <span class="${change > 0.005 ? "down" : change < -0.005 ? "up" : ""}">${formatChange(change)}</span>` : ""));
+                (lastReceipt && openAvgCost != null ? `<br>last received ${formatCost(lastReceipt.unitCost)} (${formatDay(lastReceipt.receivedDay)}) · <span class="${change > 0.005 ? "down" : change < -0.005 ? "up" : ""}">${formatPercent(change)}</span>` : ""));
         }
     }
     byId("ivKpis").innerHTML = kpis;
@@ -1417,12 +1136,12 @@ function renderItemView() {
     const recent = windowReceipts.slice().sort((a, b) => b.receivedDay - a.receivedDay);
     byId("ivReceiptsSub").textContent = state.history ? `${recent.length} received lines · ${state.historyYears ? "last " + state.historyYears + " yr" : "all history"}` : "load the PO history file";
     renderTable("ivReceipts", [
-        { field: "receivedDay", label: "Received", format: formatDayYear, csv: row => isoDay(row.receivedDay), nowrap: true },
+        { field: "receivedDay", label: "Received", format: formatDayWithYear, csv: row => isoDay(row.receivedDay), nowrap: true },
         { field: "po", label: "PO" },
         ...(isStyle ? [{ field: "item", label: "Item" }] : []),
         { field: "vendor", label: "Vendor", truncate: true },
-        { field: "orderDay", label: "Ordered", format: formatDayYear, csv: row => isoDay(row.orderDay), nowrap: true },
-        { field: "lineDay", label: "Expected", format: formatDayYear, csv: row => row.lineDay == null ? "" : isoDay(row.lineDay), nowrap: true },
+        { field: "orderDay", label: "Ordered", format: formatDayWithYear, csv: row => isoDay(row.orderDay), nowrap: true },
+        { field: "lineDay", label: "Expected", format: formatDayWithYear, csv: row => row.lineDay == null ? "" : isoDay(row.lineDay), nowrap: true },
         { field: "lead", label: "Lead (d)", numeric: true },
         { field: "slip", label: "Slip (d)", numeric: true, html: row => slipHtml(row.slip), csv: row => row.slip },
         { field: "qtyReceived", label: "Qty", numeric: true, format: formatQty },
@@ -1501,7 +1220,7 @@ function renderItemYears(receipts) {
         { field: "value", label: "$ rec'd", numeric: true, format: formatMoney },
         { field: "avgCost", label: "Avg cost/ea", numeric: true, format: formatCost },
         { field: "costChange", label: "vs prior yr", numeric: true, html: row => row.costChange == null ? '<span class="muted">—</span>'
-            : `<span class="${row.costChange > 0.005 ? "down" : row.costChange < -0.005 ? "up" : ""}">${formatChange(row.costChange)}</span>`, csv: row => row.costChange },
+            : `<span class="${row.costChange > 0.005 ? "down" : row.costChange < -0.005 ? "up" : ""}">${formatPercent(row.costChange)}</span>`, csv: row => row.costChange },
         { field: "medianLead", label: "Lead (d)", numeric: true, format: value => value == null ? "—" : Math.round(value) },
         { field: "onTimePct", label: "On time", numeric: true, format: formatPct, csv: row => row.onTimePct },
         { field: "vendors", label: "Vendors", numeric: true }
@@ -1541,7 +1260,7 @@ function renderItemVendors(openLines, windowReceipts) {
         { field: "medianLead", label: "Lead (d)", numeric: true, format: value => value == null ? "—" : Math.round(value) },
         { field: "onTimePct", label: "On time", numeric: true, format: formatPct, csv: row => row.onTimePct },
         { field: "medianSlip", label: "Typ. slip", numeric: true, html: row => slipHtml(row.medianSlip == null ? null : Math.round(row.medianSlip)), csv: row => row.medianSlip },
-        { field: "lastOrder", label: "Last order", format: formatDayYear, csv: row => row.lastOrder == null ? "" : isoDay(row.lastOrder), nowrap: true },
+        { field: "lastOrder", label: "Last order", format: formatDayWithYear, csv: row => row.lastOrder == null ? "" : isoDay(row.lastOrder), nowrap: true },
         { field: "lastCost", label: "Last cost/ea", numeric: true, format: formatCost }
     ], rows, { empty: "No vendors." });
 }
@@ -1661,7 +1380,7 @@ function renderSpend(prefix, keep) {
             const total = sumOf(bucket.segments);
             return `<b>${bucket.label}</b> · ${orderBasis ? "ordered" : "arriving"}<br>Total ${format(total)}` +
                 series.map((entry, position) => bucket.segments[position] > 0 ? `<br><i class="sw" style="background:${entry.color}"></i> ${entry.name}: ${format(bucket.segments[position])}` : "").join("") +
-                (bucket.line != null ? `<br>Same period last year: ${format(bucket.line)}${bucket.line > 0 ? ` (${formatChange(total / bucket.line - 1)})` : ""}` : "");
+                (bucket.line != null ? `<br>Same period last year: ${format(bucket.line)}${bucket.line > 0 ? ` (${formatPercent(total / bucket.line - 1)})` : ""}` : "");
         },
         onClick: bucketIndex => {
             const period = buckets[bucketIndex].period;
@@ -1695,7 +1414,7 @@ function renderSpend(prefix, keep) {
         ...group, vendor: [...group.vendors].join(", "), lineCount: group.lines.size, itemCount: group.items.size,
         isOpen: state.idx.openKeys.size > 0 && [...group.lines].some(line => state.idx.openKeys.has(group.po + "|" + line))
     })).sort((a, b) => orderBasis ? (b.orderDay ?? 0) - (a.orderDay ?? 0) : (b.firstArrival ?? 0) - (a.firstArrival ?? 0));
-    const arrivalText = row => row.firstArrival == null ? "—" : row.firstArrival === row.lastArrival ? formatDayYear(row.firstArrival) : `${formatDay(row.firstArrival)} – ${formatDayYear(row.lastArrival)}`;
+    const arrivalText = row => row.firstArrival == null ? "—" : row.firstArrival === row.lastArrival ? formatDayWithYear(row.firstArrival) : `${formatDay(row.firstArrival)} – ${formatDayWithYear(row.lastArrival)}`;
     const periodText = state.spendPeriod != null ? grain.label(state.spendPeriod)
         : `${grain.label(firstPeriod)} – ${grain.label(lastPeriod)}`;
     byId(prefix + "SpendPOsTitle").textContent = `POs ${orderBasis ? "ordered" : "arriving"} · ${periodText}`;
@@ -1704,7 +1423,7 @@ function renderSpend(prefix, keep) {
     renderTable(prefix + "SpendPOs", [
         { field: "po", label: "PO" },
         { field: "vendor", label: "Vendor", truncate: true },
-        { field: "orderDay", label: "Ordered", format: formatDayYear, csv: row => row.orderDay == null ? "" : isoDay(row.orderDay), nowrap: true },
+        { field: "orderDay", label: "Ordered", format: formatDayWithYear, csv: row => row.orderDay == null ? "" : isoDay(row.orderDay), nowrap: true },
         { label: orderBasis ? "Arrival (rec'd / ETA)" : "Arrival", sort: row => row.firstArrival, html: row => escapeHtml(arrivalText(row)), csv: arrivalText },
         { field: "isOpen", label: "Status", sort: row => row.isOpen ? 1 : 0, html: row => row.isOpen ? '<span class="tag">open</span>' : '<span class="tag ok">closed</span>', csv: row => row.isOpen ? "open" : "closed" },
         { field: "lineCount", label: "Lines", numeric: true },
@@ -1718,10 +1437,10 @@ function wireSpendControls(panel) {
     panel.querySelectorAll("[data-spend]").forEach(segment => segment.querySelectorAll("button").forEach(button => button.addEventListener("click", () => {
         if (segment.dataset.spend === "basis") state.spendBasis = button.dataset.v; else state.spendGrain = button.dataset.v;
         state.spendPeriod = null;
-        delete state.tableSort.ovSpendPOs; delete state.tableSort.ivSpendPOs;
+        resetTableSort("ovSpendPOs"); resetTableSort("ivSpendPOs");
         render();
     })));
-    panel.querySelector("[data-csv]").addEventListener("click", event => downloadTableCsv(event.target.dataset.csv));
+    panel.querySelector("[data-csv]").addEventListener("click", event => exportTableCsv(event.target.dataset.csv));
     panel.querySelector("button[id$='SpendClear']").addEventListener("click", () => { state.spendPeriod = null; render(); });
 }
 
@@ -1733,17 +1452,17 @@ function openLineDialog(line) {
     const pairs = [
         ["Vendor", line.vendor + (line.supplierId ? ` (${line.supplierId})` : "")],
         ["PO type / location", `${line.poType || "—"} / ${line.location || "—"}`],
-        ["Ordered", formatDayYear(line.orderDay)],
-        ["Line expected ship", formatDayYear(line.lineShipDay)],
-        ["Arrival (line expected date)", `${formatDayYear(line.eta)} · ${statusHtml(line)}`],
-        ["Vessel", line.vesselNo ? `${line.vesselNo}, vessel expected ${formatDayYear(line.vesselDay)}` +
+        ["Ordered", formatDayWithYear(line.orderDay)],
+        ["Line expected ship", formatDayWithYear(line.lineShipDay)],
+        ["Arrival (line expected date)", `${formatDayWithYear(line.eta)} · ${statusHtml(line)}`],
+        ["Vessel", line.vesselNo ? `${line.vesselNo}, vessel expected ${formatDayWithYear(line.vesselDay)}` +
             (line.vesselDay != null && line.eta != null && line.vesselDay - line.eta > 7 ? ` (${line.vesselDay - line.eta}d after the line date)` : "") : "not booked on a vessel"],
         ["Qty ordered / received / remaining", `${formatQty(line.qtyOrdered)} / ${formatQty(line.qtyReceived)} / ${formatQty(line.qtyRemaining)} (${uomQtyText(line)})`],
         ["Cost per each / value", `${formatCost(line.unitCost)} / ${formatMoney(line.value)}`]
     ];
     if (line.costFlag) pairs.push(["Cost outlier", `Entered ${formatCost(line.originalCost)}/ea, ${Math.round(line.costFlag.ratio)}× the item's reference cost. ` +
         (state.fixCostOutliers ? `Valued at the typical ${formatCost(line.costFlag.typical)}/ea.` : "Shown as entered.")]);
-    if (line.est) pairs.push(["History ETA", `${formatDayYear(line.est.day)}: order date + ${Math.round(line.est.medianLead)}d median lead (${line.est.basis}, ${line.est.count} receipts)` +
+    if (line.est) pairs.push(["History ETA", `${formatDayWithYear(line.est.day)}: order date + ${Math.round(line.est.medianLead)}d median lead (${line.est.basis}, ${line.est.count} receipts)` +
         (isAtRisk(line) ? ` <span class="tag warn">~${line.riskDays}d later than the line date</span>` : "")]);
     byId("lineKv").innerHTML = pairs.map(([key, value]) => `<div>${escapeHtml(key)}</div><div>${key === "Arrival (line expected date)" || key === "History ETA" ? value : escapeHtml(value)}</div>`).join("");
     byId("lineNotes").innerHTML = line.notes ? `<h2 style="margin:14px 0 6px">Expedite notes</h2><pre class="notes-text">${escapeHtml(line.notes)}</pre>` : "";
@@ -1785,42 +1504,6 @@ function fillVendorSelect() {
     select.value = state.vendorFilter;
 }
 
-/* ---------- IndexedDB (remember last files) ---------- */
-function openDatabase() {
-    return new Promise((resolve, reject) => {
-        const request = indexedDB.open(DB_NAME, 1);
-        request.onupgradeneeded = event => {
-            const database = event.target.result;
-            if (!database.objectStoreNames.contains(STORE_NAME)) database.createObjectStore(STORE_NAME, { keyPath: "id" });
-        };
-        request.onsuccess = () => resolve(request.result);
-        request.onerror = () => reject(request.error);
-    });
-}
-async function saveToCache(recordId, data) {
-    try {
-        const database = await openDatabase();
-        await new Promise((resolve, reject) => {
-            const transaction = database.transaction(STORE_NAME, "readwrite");
-            transaction.objectStore(STORE_NAME).put({ id: recordId, data });
-            transaction.oncomplete = resolve;
-            transaction.onerror = () => reject(transaction.error);
-        });
-    } catch (error) { console.warn("Could not cache data", error); }
-}
-async function loadFromCache(recordId) {
-    try {
-        const database = await openDatabase();
-        const record = await new Promise((resolve, reject) => {
-            const transaction = database.transaction(STORE_NAME, "readonly");
-            const request = transaction.objectStore(STORE_NAME).get(recordId);
-            request.onsuccess = () => resolve(request.result);
-            request.onerror = () => reject(request.error);
-        });
-        return record && record.data && record.data.version === CACHE_VERSION ? record.data : null;
-    } catch (error) { return null; }
-}
-
 /* ---------- file loading ----------
    Each file is routed by its (normalized) header: history has received_date/complete, the items
    file has short_code, the open PO file has qty_remaining. Nothing is uploaded anywhere. */
@@ -1838,11 +1521,11 @@ async function handleFiles(fileList) {
             const header = text.slice(0, 3000).split(/\r?\n/)[0].split(",").map(normalizeColumnName).join(",");
             const fileDate = file.lastModified ? Math.floor((file.lastModified - new Date(file.lastModified).getTimezoneOffset() * 60000) / DAY_MS) : null;
             if (header.includes("received_date") || header.includes(",complete")) {
-                state.history = buildHistoryModel(text, file.name, fileDate); saveToCache("history", state.history);
+                state.history = buildHistoryModel(text, file.name, fileDate); cache.save("history", state.history);
             } else if (header.includes("short_code")) {
-                state.items = buildItemsModel(text, file.name, fileDate); saveToCache("items", state.items);
+                state.items = buildItemsModel(text, file.name, fileDate); cache.save("items", state.items);
             } else if (header.includes("qty_remaining")) {
-                state.open = buildOpenModel(text, file.name, fileDate); saveToCache("open", state.open);
+                state.open = buildOpenModel(text, file.name, fileDate); cache.save("open", state.open);
                 state.bucketFilter = null;
             } else throw new Error("Not a recognized file (expected Open PO Items, PO Items Date Range, or All Active Items).");
         } catch (error) {
@@ -1878,7 +1561,7 @@ function wireSegment(segmentId, onChange) {
 }
 wireSegment("metricSeg", value => { state.metric = value; render(); });
 wireSegment("bucketSeg", value => { state.bucket = value; state.bucketFilter = null; render(); });
-wireSegment("groupSeg", value => { state.ovGroup = value; delete state.tableSort.ovItems; render(); });
+wireSegment("groupSeg", value => { state.ovGroup = value; resetTableSort("ovItems"); render(); });
 byId("histSel").addEventListener("change", event => { state.historyYears = +event.target.value; if (state.idx) { computeLeadStats(); render(); } });
 byId("fixCost").addEventListener("change", event => { state.fixCostOutliers = event.target.checked; if (state.idx) { indexData(); render(); } });
 byId("vendorSel").addEventListener("change", event => { state.vendorFilter = event.target.value; state.bucketFilter = null; render(); });
@@ -1887,7 +1570,7 @@ byId("backBtn").addEventListener("click", () => select(null));
 byId("lineClose").addEventListener("click", () => byId("lineDlg").close());
 byId("lineItemBtn").addEventListener("click", () => { byId("lineDlg").close(); select("item", dialogItem); });
 byId("lineDlg").addEventListener("click", event => { if (event.target === byId("lineDlg")) byId("lineDlg").close(); });
-document.querySelectorAll("[data-csv]").forEach(button => button.addEventListener("click", () => downloadTableCsv(button.dataset.csv)));
+document.querySelectorAll("[data-csv]").forEach(button => button.addEventListener("click", () => exportTableCsv(button.dataset.csv)));
 window.addEventListener("hashchange", applyHash);
 let resizeTimer;
 window.addEventListener("resize", () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(() => { if (state.idx) render(); }, 200); });
@@ -1896,7 +1579,7 @@ document.addEventListener("drop", event => { event.preventDefault(); if (event.d
 
 // On open: restore the last files from IndexedDB, then apply any #item=… in the URL.
 (async () => {
-    const [open, historyModel, items] = await Promise.all([loadFromCache("open"), loadFromCache("history"), loadFromCache("items")]);
+    const [open, historyModel, items] = await Promise.all([cache.load("open"), cache.load("history"), cache.load("items")]);
     state.open = open; state.history = historyModel; state.items = items;
     if (open || historyModel || items) {
         try { indexData(); } catch (error) { console.warn(error); }

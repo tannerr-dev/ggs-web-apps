@@ -109,6 +109,9 @@ td { padding: 4px 6px; border-bottom: 1px solid var(--grid); vertical-align: mid
 td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
 tr.click { cursor: pointer; }
 tr.click:hover td { background: var(--grid); }
+th.sortable { cursor: pointer; user-select: none; }
+th.sortable:hover { color: var(--fg); }
+td.nowrap { white-space: nowrap; }
 td.key { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .up { color: var(--up); }
 .down { color: var(--down); }
@@ -269,6 +272,7 @@ dialog::backdrop { background: rgba(0,0,0,.5); }
 <div class="tooltip" id="tip"></div>
 <div class="loading" id="loading">Reading file…</div>
 
+<script src="./assets/lib.js"></script>
 <script>
 "use strict";
 /* ============================================================
@@ -296,11 +300,12 @@ dialog::backdrop { background: rgba(0,0,0,.5); }
    that row's key id for any dimension.
    ============================================================ */
 
-const MISSING_DAY = -2147483648;     // sentinel for "missing/invalid date" (smallest Int32)
-const DAY_MS = 864e5;                // milliseconds in a day (86,400,000)
-const DB_NAME = "weeklySalesDash";   // separate from other tools' IndexedDB ("myApp") so nothing collides
-const STORE_NAME = "data";
+/* Shared helpers (formatting, day numbers, toDay, parseNumber, parseCSV, downloadCsv, createCache, byId …)
+   come from assets/lib.js, loaded before this script. */
+const MISSING_DAY = -2147483648;     // sentinel for "missing/invalid date" (smallest Int32): typed arrays can't hold null
 const CACHE_VERSION = 2;             // bump when the cached data's shape changes; older caches are ignored
+// IndexedDB name kept separate from other tools' so nothing collides
+const cache = createCache({ dbName: "weeklySalesDash", version: CACHE_VERSION });
 const DIMENSIONS = ["shortCode", "item", "customer"];
 const FLAG_SAMPLE = 1;               // bit flag: row belongs to a sample customer
 const FLAG_DUPLICATE = 2;            // bit flag: row repeats an earlier invoice/order/line/item/qty
@@ -319,28 +324,11 @@ const state = {
     excludeSamples: true,     // drop rows whose customer name contains "sample"
     selectedWeek: null,       // index of the selected week in state.weekly.weeks
     anomalyFilter: "all",     // which anomaly type chip is active
-    tableExports: {}          // last rendered columns + rows per table, used by the CSV download buttons
 };
 
-/* ---------- formatting helpers ----------
-   formatMoney(1234.5) → "$1,235"   formatMoneyCents → "$1,234.50"   formatMoneyShort → "$1.2k" / "$1.43M"
-   formatPercent(0.153) → "+15%"    percentChange(current, previous) → current/previous - 1
-                                    (null when previous is 0, i.e. nothing to compare against)
-   changeHtml(current, previous) → coloured "▲ +15%" / "▼ -8%" span, or "new" when there was nothing before.
-   escapeHtml() makes text safe to insert as HTML (names with & < > or quotes can't break the page).
-   formatDay(dayNumber) → "Nov 16" etc. All date formatting uses UTC to match the day-number scheme. */
-const wholeNumberFormat = new Intl.NumberFormat("en-US", { maximumFractionDigits: 0 });
-const centsFormat = new Intl.NumberFormat("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-const formatMoney = amount => (amount < 0 ? "-$" : "$") + wholeNumberFormat.format(Math.abs(amount));
-const formatMoneyCents = amount => (amount < 0 ? "-$" : "$") + centsFormat.format(Math.abs(amount));
-const formatMoneyShort = amount => {
-    const absolute = Math.abs(amount), prefix = amount < 0 ? "-$" : "$";
-    if (absolute >= 1e6) return prefix + (absolute / 1e6).toFixed(2) + "M";
-    if (absolute >= 1e4) return prefix + (absolute / 1e3).toFixed(1) + "k";
-    return prefix + wholeNumberFormat.format(absolute);
-};
-const formatPercent = fraction => fraction == null || !isFinite(fraction) ? "—"
-    : (fraction >= 0 ? "+" : "") + (fraction * 100).toFixed(Math.abs(fraction) < 0.1 ? 1 : 0) + "%";
+/* ---------- formatting helpers (the rest are in assets/lib.js) ----------
+   percentChange(current, previous) → current/previous - 1 (null when previous is 0, i.e. nothing to compare against)
+   changeHtml(current, previous) → coloured "▲ +15%" / "▼ -8%" span, or "new" when there was nothing before. */
 const percentChange = (current, previous) => previous > 0 ? current / previous - 1 : null;
 function changeHtml(current, previous) {
     const change = percentChange(current, previous);
@@ -349,102 +337,6 @@ function changeHtml(current, previous) {
     const arrow = change > 0.005 ? "▲ " : change < -0.005 ? "▼ " : "";
     return `<span class="${cssClass}">${arrow}${formatPercent(change)}</span>`;
 }
-const HTML_ENTITIES = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
-const escapeHtml = text => String(text ?? "").replace(/[&<>"']/g, character => HTML_ENTITIES[character]);
-const dayToDate = dayNumber => new Date(dayNumber * DAY_MS);
-const formatDay = dayNumber => dayToDate(dayNumber).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
-const formatDayWithYear = dayNumber => dayToDate(dayNumber).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric", timeZone: "UTC" });
-const formatWeekday = dayNumber => dayToDate(dayNumber).toLocaleDateString("en-US", { weekday: "short", timeZone: "UTC" });
-const weekdayOf = dayNumber => ((dayNumber + 4) % 7 + 7) % 7; // 0 = Sunday (1970-01-01 was a Thursday)
-
-/* ---------- parsing ---------- */
-
-/* Convert a date string to a day number (days since 1970-01-01 UTC).
-   Accepts "7/20/2026", "7/20/26" (2-digit year → 20xx) and ISO "2026-07-20".
-   Returns MISSING_DAY for blank or unrecognised values so callers can skip the row. */
-function toDay(text) {
-    if (text == null) return MISSING_DAY;
-    text = String(text).trim();
-    if (!text) return MISSING_DAY;
-    let year, month, day;
-    if (text.includes("/")) {
-        const parts = text.split(/[\/\s]/);
-        month = +parts[0]; day = +parts[1]; year = +parts[2];
-        if (year < 100) year += 2000;
-    } else if (/^\d{4}-\d{1,2}-\d{1,2}/.test(text)) {
-        const parts = text.slice(0, 10).split("-");
-        year = +parts[0]; month = +parts[1]; day = +parts[2];
-    } else return MISSING_DAY;
-    if (!(year > 1990 && month >= 1 && month <= 12 && day >= 1 && day <= 31)) return MISSING_DAY;
-    return Math.floor(Date.UTC(year, month - 1, day) / DAY_MS);
-}
-/* Convert a numeric/money string to a number. Handles "$7.50", "1,234", and
-   accounting negatives like "(12.00)". Returns NaN when it isn't a number. */
-function parseNumber(text) {
-    if (text == null) return NaN;
-    text = String(text).trim();
-    if (!text) return NaN;
-    let isNegative = false;
-    if (text[0] === "(" && text.endsWith(")")) { isNegative = true; text = text.slice(1, -1); }
-    text = text.replace(/[$,\s]/g, "");
-    const value = Number(text);
-    return isNegative ? -value : value;
-}
-
-/* Streaming CSV parser. Calls onRow(arrayOfStrings) once per record (the header is the first record).
-   Follows the standard CSV rules: fields may be wrapped in double quotes, a quoted field can
-   contain commas/newlines, and "" inside quotes means a literal quote — e.g. "FULL SOURCE, LLC.".
-   It walks the text with character codes rather than split() because split can't handle
-   quoted commas, and this avoids building a 230k-element array of lines in memory. */
-function parseCSV(text, onRow) {
-    const QUOTE = 34, COMMA = 44, LINE_FEED = 10, CARRIAGE_RETURN = 13, BYTE_ORDER_MARK = 0xFEFF;
-    const textLength = text.length;
-    let position = text.charCodeAt(0) === BYTE_ORDER_MARK ? 1 : 0;   // skip a UTF-8 BOM if the export added one
-    let fields = [];
-    while (position < textLength) {
-        let charCode = text.charCodeAt(position);
-        if (charCode === QUOTE) {
-            // Quoted field: jump from quote to quote with indexOf (fast), un-doubling "" as we go.
-            let segmentStart = position + 1, value = "";
-            for (;;) {
-                const quotePosition = text.indexOf('"', segmentStart);
-                if (quotePosition < 0) { value += text.slice(segmentStart); position = textLength; break; } // unterminated quote: take the rest
-                value += text.slice(segmentStart, quotePosition);
-                if (text.charCodeAt(quotePosition + 1) === QUOTE) { value += '"'; segmentStart = quotePosition + 2; } // "" → literal "
-                else { position = quotePosition + 1; break; }                                                         // closing quote
-            }
-            fields.push(value);
-            // ignore any stray characters between the closing quote and the next delimiter
-            while (position < textLength) {
-                charCode = text.charCodeAt(position);
-                if (charCode === COMMA || charCode === LINE_FEED || charCode === CARRIAGE_RETURN) break;
-                position++;
-            }
-        } else {
-            // Unquoted field: read up to the next comma or line break.
-            let fieldEnd = position;
-            while (fieldEnd < textLength) {
-                charCode = text.charCodeAt(fieldEnd);
-                if (charCode === COMMA || charCode === LINE_FEED || charCode === CARRIAGE_RETURN) break;
-                fieldEnd++;
-            }
-            fields.push(text.slice(position, fieldEnd));
-            position = fieldEnd;
-        }
-        if (position >= textLength) { onRow(fields); return; }   // end of file without a trailing newline
-        charCode = text.charCodeAt(position);
-        if (charCode === COMMA) {                                 // comma → next field
-            position++;
-            if (position >= textLength) { fields.push(""); onRow(fields); return; }
-            continue;
-        }
-        // \r\n or \n → end of record
-        if (charCode === CARRIAGE_RETURN && text.charCodeAt(position + 1) === LINE_FEED) position += 2; else position++;
-        onRow(fields);
-        fields = [];
-    }
-}
-
 /* Parse the sales CSV into a compact "columnar" model.
    Instead of 230k row objects, each column is one array (orderDay[row], quantity[row], revenue[row] …
    all describe the same row). Typed arrays (Int32Array / Float64Array) are much smaller and faster
@@ -486,7 +378,7 @@ function buildSalesModel(text, fileName) {
         checks.rows++;
         // get a field by column name ("" if the column is absent)
         const field = name => columnIndex[name] === undefined ? "" : (fields[columnIndex[name]] ?? "");
-        const orderDay = toDay(field("order_date"));
+        const orderDay = toDay(field("order_date")) ?? MISSING_DAY;
         const itemId = field("item_id").trim();
         const quantity = parseNumber(field("qty_shipped"));
         const listedPrice = parseNumber(field("unit_price"));
@@ -518,7 +410,7 @@ function buildSalesModel(text, fileName) {
         const cost = quantity * unitCost;
         const customerName = field("customer_name").trim() || "(blank customer)";
         const isSample = /sample/i.test(customerName);   // e.g. "SAMPLES 1005 Bill Hanley"
-        const invoiceDay = toDay(field("invoice_date"));
+        const invoiceDay = toDay(field("invoice_date")) ?? MISSING_DAY;
         if (invoiceDay === MISSING_DAY) checks.missingInvoiceDate++;
         else if (invoiceDay < orderDay) checks.invoiceBeforeOrder++;
         if (quantity < 0) checks.negativeQty++;
@@ -637,48 +529,6 @@ function seasonalExpectation(quarters, baselineAvg, weekIndex, baselineWeeks, cl
 }
 function updateQuarterlyStatus() {
     byId("qaStatus").textContent = state.quarterly ? `· Seasonal: ${state.quarterly.fileName}` : "";
-}
-
-/* ---------- IndexedDB (remember last file) ----------
-   IndexedDB is the browser's built-in database. It is used only so the last loaded files
-   are still there when the page is reopened. Two records are stored: id "model" (parsed sales
-   file) and id "qa" (quarterly averages). Nothing leaves the computer. Clearing the browser's
-   site data, or loading a new file, replaces them. Errors are swallowed: caching is a
-   convenience, and the dashboard works without it. */
-function openDatabase() {
-    return new Promise((resolve, reject) => {
-        const request = indexedDB.open(DB_NAME, 1);
-        request.onupgradeneeded = event => {
-            const database = event.target.result;
-            if (!database.objectStoreNames.contains(STORE_NAME)) database.createObjectStore(STORE_NAME, { keyPath: "id" });
-        };
-        request.onsuccess = () => resolve(request.result);
-        request.onerror = () => reject(request.error);
-    });
-}
-async function saveToCache(recordId, data) {
-    try {
-        const database = await openDatabase();
-        await new Promise((resolve, reject) => {
-            const transaction = database.transaction(STORE_NAME, "readwrite");
-            transaction.objectStore(STORE_NAME).put({ id: recordId, data });
-            transaction.oncomplete = resolve;
-            transaction.onerror = () => reject(transaction.error);
-        });
-    } catch (error) { console.warn("Could not cache data", error); }
-}
-// Returns the cached data, or null if missing or saved by an older version of this page (different shape).
-async function loadFromCache(recordId) {
-    try {
-        const database = await openDatabase();
-        const record = await new Promise((resolve, reject) => {
-            const transaction = database.transaction(STORE_NAME, "readonly");
-            const request = transaction.objectStore(STORE_NAME).get(recordId);
-            request.onsuccess = () => resolve(request.result);
-            request.onerror = () => reject(request.error);
-        });
-        return record && record.data && record.data.version === CACHE_VERSION ? record.data : null;
-    } catch (error) { return null; }
 }
 
 /* ---------- aggregation (re-run when date basis / week start / samples change) ----------
@@ -1154,24 +1004,10 @@ function findAnomalies(baseline) {
 
 /* ---------- rendering ----------
    Everything below only READS state.view / state.weekly and writes HTML. No calculations that change results. */
-const byId = id => document.getElementById(id);
-const tooltipElement = byId("tip");
-// Hover tooltip: positioned next to the mouse and flipped so it never runs off the right/bottom edge.
-function showTooltip(event, html) {
-    tooltipElement.innerHTML = html;
-    tooltipElement.style.opacity = 1;
-    const left = Math.min(event.clientX + 12, window.innerWidth - tooltipElement.offsetWidth - 8);
-    const top = event.clientY + 14 + tooltipElement.offsetHeight > window.innerHeight
-        ? event.clientY - tooltipElement.offsetHeight - 10 : event.clientY + 14;
-    tooltipElement.style.left = left + "px";
-    tooltipElement.style.top = top + "px";
-}
-const hideTooltip = () => tooltipElement.style.opacity = 0;
 
 function weekLabel(week) { return `${formatDay(week.start)} – ${formatDay(week.end)}`; }
 const DIMENSION_LABEL = { shortCode: "Short code", item: "Item ID", customer: "Customer" };
 const DIMENSION_PLURAL = { shortCode: "short codes", item: "items", customer: "customers" };
-const truncateText = (text, maxLength) => text.length > maxLength ? text.slice(0, maxLength - 1) + "…" : text;
 
 /* Draw every section from state.view. Tables are described as column lists:
      { field: property of the row, label: header text, numeric: right-align, format(value): display text,
@@ -1223,9 +1059,9 @@ function renderDashboard() {
         sparklineColumn(dimension)
     ];
     renderTable("topMain", topColumns(state.dimension, isCustomerView ? "Items" : "Cust."), view.topMain,
-        entry => openDrillDown(state.dimension, entry.key));
+        { onRowClick: entry => openDrillDown(state.dimension, entry.key) });
     renderTable("topOther", topColumns(view.otherDimension, view.otherDimension === "customer" ? "Items" : "Cust."), view.topOther,
-        entry => openDrillDown(view.otherDimension, entry.key));
+        { onRowClick: entry => openDrillDown(view.otherDimension, entry.key) });
 
     // growers
     const contributorNoun = isCustomerView ? "item" : "customer";
@@ -1244,7 +1080,7 @@ function renderDashboard() {
           html: entry => `<span class="key" title="${escapeHtml(entry.topContributor.name)}">${escapeHtml(truncateText(entry.topContributor.name, 34))}</span> <span class="muted">${(entry.topContributor.share * 100).toFixed(0)}%</span>`,
           csv: entry => `${entry.topContributor.name} (${(entry.topContributor.share * 100).toFixed(0)}%)` },
         sparklineColumn(state.dimension)
-    ], view.growers, entry => openDrillDown(state.dimension, entry.key), "No unusual spikes this week at the current thresholds.");
+    ], view.growers, { onRowClick: entry => openDrillDown(state.dimension, entry.key), empty: "No unusual spikes this week at the current thresholds." });
 
     byId("sustSub").textContent = `${view.counts.sustained} found · 4-wk avg ≥ 1.5× prior ${state.baselineWeekCount} wks`;
     renderTable("sustained", [
@@ -1255,7 +1091,7 @@ function renderDashboard() {
         { field: "excess", label: "Added (4 wks)", numeric: true, format: formatMoney },
         ...seasonalColumns,
         sparklineColumn(state.dimension)
-    ], view.sustained, entry => openDrillDown(state.dimension, entry.key), "No sustained growers at the current thresholds.");
+    ], view.sustained, { onRowClick: entry => openDrillDown(state.dimension, entry.key), empty: "No sustained growers at the current thresholds." });
 
     byId("declSub").textContent = `${view.counts.decliners} found · avg ≥ ${formatMoney(state.minWeeklyRevenue)}/wk, down ≥ 50%`;
     renderTable("decliners", [
@@ -1267,63 +1103,18 @@ function renderDashboard() {
         ...seasonalColumns,
         activeWeeksColumn,
         sparklineColumn(state.dimension)
-    ], view.decliners, entry => openDrillDown(state.dimension, entry.key), "No unusual declines at the current thresholds.");
+    ], view.decliners, { onRowClick: entry => openDrillDown(state.dimension, entry.key), empty: "No unusual declines at the current thresholds." });
 
     renderAnomalies();
     renderDataChecks();
     renderNotes();
 }
 
-/* Generic table builder used by every table on the page.
-   containerId: element to fill; columns: column list (see renderDashboard); rows: data objects;
-   onRowClick(entry): optional drill-down. Also remembers columns + rows in state.tableExports
-   so that table's CSV button exports exactly what's shown.
-   All text goes through escapeHtml() so customer/item names can't inject HTML. */
-function renderTable(containerId, columns, rows, onRowClick, emptyMessage) {
-    state.tableExports[containerId] = { columns, rows };
-    const container = byId(containerId);
-    if (!rows.length) { container.innerHTML = `<div class="empty">${escapeHtml(emptyMessage || "Nothing to show.")}</div>`; return; }
-    let html = "<table><thead><tr>" + columns.map(column => `<th class="${column.numeric ? "num" : ""}">${escapeHtml(column.label)}</th>`).join("") + "</tr></thead><tbody>";
-    rows.forEach((entry, rowPosition) => {
-        html += `<tr class="${onRowClick ? "click" : ""}" data-i="${rowPosition}">` + columns.map(column => {
-            let cellHtml;
-            if (column.html) cellHtml = column.html(entry);
-            else { const rawValue = entry[column.field]; cellHtml = escapeHtml(column.format ? column.format(rawValue) : rawValue); }
-            const cssClass = (column.numeric ? "num " : "") + (column.truncate ? "key" : "");
-            const title = column.truncate ? ` title="${escapeHtml(entry[column.field])}"` : "";
-            return `<td class="${cssClass}"${title}>${cellHtml}</td>`;
-        }).join("") + "</tr>";
-    });
-    container.innerHTML = html + "</tbody></table>";
-    if (onRowClick) {
-        container.querySelectorAll("tr.click").forEach(tableRow =>
-            tableRow.addEventListener("click", () => onRowClick(rows[+tableRow.dataset.i])));
-    }
-}
 
-/* CSV download for a table. Numbers are exported raw (not "$1,234") so they stay numeric in Excel.
-   The file is built in memory and saved via a temporary download link. Nothing is uploaded. */
-function downloadTableCsv(containerId) {
-    const tableExport = state.tableExports[containerId];
-    if (!tableExport) return;
-    const columns = tableExport.columns.filter(column => !column.noCsv);
-    const csvQuote = value => { const text = String(value ?? ""); return /[",\n]/.test(text) ? '"' + text.replace(/"/g, '""') + '"' : text; };
-    const exportValue = (column, entry) => {
-        if (column.csv) return column.csv(entry);
-        const rawValue = entry[column.field];
-        if (column.format && typeof rawValue === "number") return rawValue;
-        return column.format ? column.format(rawValue) : rawValue;
-    };
-    const csvLines = [columns.map(column => csvQuote(column.label)).join(",")];
-    for (const entry of tableExport.rows) csvLines.push(columns.map(column => csvQuote(exportValue(column, entry))).join(","));
-    const blob = new Blob([csvLines.join("\n")], { type: "text/csv" });
-    const downloadLink = document.createElement("a");
-    downloadLink.href = URL.createObjectURL(blob);
-    downloadLink.download = `${containerId}_week_${new Date(state.view.week.start * DAY_MS).toISOString().slice(0, 10)}.csv`;
-    downloadLink.click();
-    setTimeout(() => URL.revokeObjectURL(downloadLink.href), 1000);
+/* Tables use renderTable() from assets/lib.js: header click sorts, and the CSV button exports what is shown. */
+function exportTableCsv(containerId) {
+    downloadTableCsv(containerId, `${containerId}_week_${isoDay(state.view.week.start)}.csv`);
 }
-
 /* Tiny inline trend line (SVG) of the last `weekSpan` weeks ending at weekIndex. The dot marks the selected week.
    Each sparkline has its own scale. It shows shape (rising/spiky/steady), not size. */
 function sparkline(weeklyValues, weekIndex, weekSpan) {
@@ -1461,17 +1252,6 @@ function barChart(container, bars, selectedIndex, options = {}) {
         if (options.onClick) hitArea.addEventListener("click", () => options.onClick(+hitArea.dataset.i));
     });
 }
-// SVG path for a bar with rounded top corners and a square bottom on the baseline.
-function roundedTopBarPath(x, y, width, height, radius) {
-    if (height <= 0) return "";
-    radius = Math.min(radius, height);
-    return `M${x},${y + height}V${y + radius}Q${x},${y} ${x + radius},${y}H${x + width - radius}Q${x + width},${y} ${x + width},${y + radius}V${y + height}Z`;
-}
-// Round an axis maximum up to a "nice" number (1, 2, 2.5, 5 or 10 × a power of ten), e.g. 1.93M → 2M.
-function niceCeiling(value) {
-    const magnitude = Math.pow(10, Math.floor(Math.log10(value))), leading = value / magnitude;
-    return (leading <= 1 ? 1 : leading <= 2 ? 2 : leading <= 2.5 ? 2.5 : leading <= 5 ? 5 : 10) * magnitude;
-}
 // For each week: average of the `count` complete weeks BEFORE it (the same baseline the analysis uses).
 // null for partial weeks or when there's too little history (< 4 weeks).
 function rollingBaselineAverage(values, weeks, count) {
@@ -1539,10 +1319,10 @@ function renderAnomalies() {
         { field: "orderNo", label: "Order" },
         { field: "detail", label: "Detail" },
         { field: "impact", label: "$ impact", numeric: true, format: value => value == null ? "" : formatMoney(value) }
-    ], shownAnomalies.slice(0, 500), anomaly => {
+    ], shownAnomalies.slice(0, 500), { onRowClick: anomaly => {
         if (anomaly.item) openDrillDown("item", state.sales.names.item.indexOf(anomaly.item));
         else if (anomaly.customer) openDrillDown("customer", state.sales.names.customer.indexOf(anomaly.customer));
-    }, "No anomalies flagged for this week.");
+    }, empty: "No anomalies flagged for this week." });
 }
 
 // "Data checks" panel: whole-file counts collected during parsing (see buildSalesModel).
@@ -1644,7 +1424,7 @@ function openDrillDown(dimension, keyId) {
         { field: "marginPct", label: "GM %", numeric: true,
           html: summary => summary.revenue > 0 ? ((summary.revenue - summary.cost) / summary.revenue * 100).toFixed(1) + "%" : "—",
           csv: summary => summary.revenue > 0 ? (summary.revenue - summary.cost) / summary.revenue : "" }
-    ], breakdownRows, null, "No sales this week.");
+    ], breakdownRows, { empty: "No sales this week." });
     const rowDays = state.dateBasis === "invoice" ? sales.invoiceDay : sales.orderDay;
     const lineRows = rowsThisWeek.map(row => ({
         date: rowDays[row], orderNo: sales.orderNo[row], customer: sales.names.customer[sales.customer[row]],
@@ -1659,7 +1439,7 @@ function openDrillDown(dimension, keyId) {
         { field: "quantity", label: "Qty", numeric: true, format: value => wholeNumberFormat.format(value) },
         { field: "unitPrice", label: "Price/unit", numeric: true, format: formatMoneyCents },
         { field: "revenue", label: "Revenue", numeric: true, format: formatMoney }
-    ], lineRows, null, "No lines this week.");
+    ], lineRows, { empty: "No lines this week." });
 }
 
 /* ---------- control flow ---------- */
@@ -1716,11 +1496,11 @@ async function handleFile(file) {
         if (headerLine.includes("seasonality_index")) {
             state.quarterly = buildQuarterlyModel(text, file.name);
             updateQuarterlyStatus();
-            saveToCache("qa", state.quarterly);
+            cache.save("qa", state.quarterly);
             if (state.sales) refresh(false);
         } else {
             loadSalesText(text, file.name);
-            saveToCache("model", state.sales);
+            cache.save("model", state.sales);
         }
     } catch (error) {
         console.error(error);
@@ -1750,7 +1530,7 @@ byId("dimSeg").querySelectorAll("button").forEach(clickedButton => clickedButton
     state.dimension = clickedButton.dataset.v;
     refresh(false);
 }));
-document.querySelectorAll("[data-csv]").forEach(button => button.addEventListener("click", () => downloadTableCsv(button.dataset.csv)));
+document.querySelectorAll("[data-csv]").forEach(button => button.addEventListener("click", () => exportTableCsv(button.dataset.csv)));
 byId("drillClose").addEventListener("click", () => byId("drill").close());
 byId("drill").addEventListener("click", event => { if (event.target === byId("drill")) byId("drill").close(); });
 let resizeTimer;
@@ -1768,9 +1548,9 @@ document.addEventListener("drop", event => {
 
 // On page open: restore the last quarterly file and sales file from IndexedDB, if any.
 (async () => {
-    const cachedQuarterly = await loadFromCache("qa");
+    const cachedQuarterly = await cache.load("qa");
     if (cachedQuarterly && cachedQuarterly.byLevel) { state.quarterly = cachedQuarterly; updateQuarterlyStatus(); }
-    const cachedSales = await loadFromCache("model");
+    const cachedSales = await cache.load("model");
     if (cachedSales && cachedSales.rowCount) {
         state.sales = cachedSales;
         try { refresh(true); } catch (error) { console.warn(error); }

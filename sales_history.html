@@ -1,0 +1,888 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Sales History</title>
+<link rel="shortcut icon" type="image/jpg" href="./assets/GLOBUS-WEB-FAVICON-07234.png">
+<style>
+:root {
+    --bg: hsl(360, 0%, 8%);
+    --bg2: hsl(60, 1%, 28%);
+    --bg3: hsl(43, 6%, 48%);
+    --panel: hsl(0, 0%, 11%);
+    --fg: hsl(17, 4%, 77%);
+    --fg2: hsl(0, 3%, 56%);
+    --grid: hsla(0, 0%, 100%, 0.07);
+    --bar: hsl(60, 1%, 32%);
+    --accent: #75c058;
+    --series2: #6aa7e0;
+    --up: #75c058;
+    --down: #ef6b5f;
+    --high: #ef6b5f;
+    --med: #d9a93a;
+    --low: hsl(0, 3%, 56%);
+    --btn-height: 26px;
+}
+@media (prefers-color-scheme: light) {
+    :root {
+        --bg: hsl(20, 10%, 94%);
+        --bg2: hsl(36, 4%, 78%);
+        --bg3: hsl(36, 4%, 66%);
+        --panel: hsl(20, 10%, 98%);
+        --fg: hsl(0, 2%, 9%);
+        --fg2: hsl(0, 1%, 42%);
+        --grid: hsla(0, 0%, 0%, 0.08);
+        --bar: hsl(36, 4%, 74%);
+        --accent: #3f8f2a;
+        --series2: #2f6fae;
+        --up: #2f7d1f;
+        --down: #c0392b;
+        --high: #c0392b;
+        --med: #a8770a;
+    }
+}
+* { box-sizing: border-box; }
+html, body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--fg);
+    font-family: Arial, Helvetica, sans-serif;
+    font-size: 14px;
+    scrollbar-color: hsla(0, 0%, 64%, 0.6) transparent;
+    scrollbar-width: thin;
+}
+a { color: var(--fg); }
+main { max-width: 1480px; margin: 0 auto; padding: 8px 16px 40px; }
+h1 { font-size: 20px; margin: 4px 0 8px; }
+h2 { font-size: 15px; margin: 0; }
+.muted { color: var(--fg2); font-size: 0.9em; }
+
+/* controls */
+.controls {
+    display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center;
+    padding: 8px 0 12px; border-bottom: 1px solid var(--bg2); margin-bottom: 12px;
+    position: sticky; top: 0; background: var(--bg); z-index: 5;
+}
+.controls label { display: flex; gap: 6px; align-items: center; font-size: 13px; color: var(--fg2); }
+select, input[type="number"], input[type="date"], input[type="search"], button {
+    background: var(--bg); color: var(--fg); border: 1px solid var(--bg2);
+    border-radius: 4px; height: var(--btn-height); font-size: 13px; padding: 0 6px;
+}
+input[type="search"] { width: 220px; }
+input[type="date"] { color-scheme: light dark; }
+button { cursor: pointer; }
+button:hover, input[type="file"]::file-selector-button:hover { background: var(--bg3); }
+input[type="file"] { font-size: 13px; max-width: 260px; }
+input[type="file"]::file-selector-button {
+    border: 1px solid var(--fg); border-radius: 4px; background: var(--bg2);
+    color: var(--fg); height: var(--btn-height); font-size: 12px; cursor: pointer;
+}
+.seg { display: inline-flex; border: 1px solid var(--bg2); border-radius: 4px; overflow: hidden; }
+.seg button { border: 0; border-radius: 0; border-right: 1px solid var(--bg2); }
+.seg button:last-child { border-right: 0; }
+.seg button.on { background: var(--bg2); font-weight: bold; }
+.panel-head .seg button { height: 22px; font-size: 11px; }
+#status { font-size: 13px; color: var(--fg2); }
+
+/* layout */
+.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.grid-chart { display: grid; grid-template-columns: 2fr 1fr; gap: 12px; }
+@media (max-width: 1100px) { .grid2, .grid-chart { grid-template-columns: 1fr; } }
+.panel {
+    background: var(--panel); border: 1px solid var(--bg2); border-radius: 6px;
+    padding: 10px 12px; margin-bottom: 12px; min-width: 0;
+}
+.panel-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 6px; flex-wrap: wrap; }
+.panel-head .sub { color: var(--fg2); font-size: 12px; }
+.panel-head button { height: 22px; font-size: 11px; }
+.scroll { max-height: 520px; overflow: auto; }
+
+/* KPIs */
+.kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin-bottom: 12px; }
+.kpi { background: var(--panel); border: 1px solid var(--bg2); border-radius: 6px; padding: 10px 12px; }
+.kpi .lbl { font-size: 12px; color: var(--fg2); }
+.kpi .val { font-size: 24px; font-weight: bold; margin: 4px 0; font-variant-numeric: tabular-nums; }
+.kpi .cmp { font-size: 12px; color: var(--fg2); line-height: 1.5; }
+
+/* tables (renderTable in assets/lib.js) */
+table { border-collapse: collapse; width: 100%; font-size: 13px; }
+th { text-align: left; font-weight: normal; color: var(--fg2); font-size: 12px; padding: 4px 6px;
+     position: sticky; top: 0; background: var(--panel); border-bottom: 1px solid var(--bg2); white-space: nowrap; }
+th.sortable { cursor: pointer; user-select: none; }
+th.sortable:hover { color: var(--fg); }
+td { padding: 4px 6px; border-bottom: 1px solid var(--grid); vertical-align: middle; }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+td.key { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+td.nowrap { white-space: nowrap; }
+tr.click { cursor: pointer; }
+tr.click:hover td, tr.hl td { background: var(--grid); }
+.tag { display: inline-block; font-size: 11px; padding: 1px 6px; border-radius: 9px; border: 1px solid var(--bg2); color: var(--fg2); white-space: nowrap; }
+.tag.open { border-color: var(--accent); color: var(--accent); }
+.tag.partial { border-color: var(--med); color: var(--med); }
+.sev { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; white-space: nowrap; }
+.sev i { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+.sev.high i { background: var(--high); }
+.sev.med i { background: var(--med); }
+.sev.low i { background: var(--low); }
+.empty { color: var(--fg2); padding: 12px 4px; font-size: 13px; }
+
+/* active-filter chips */
+.chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.chips:empty { display: none; }
+.chip { height: 24px; border-radius: 12px; font-size: 12px; padding: 0 10px; background: var(--bg2); }
+.chip b { margin-left: 6px; }
+
+/* charts */
+svg text { fill: var(--fg2); font-size: 11px; }
+.tooltip {
+    position: fixed; pointer-events: none; background: var(--panel); color: var(--fg);
+    border: 1px solid var(--bg2); border-radius: 5px; padding: 6px 8px; font-size: 12px;
+    opacity: 0; z-index: 50; box-shadow: 0 2px 8px rgba(0,0,0,.25); max-width: 320px;
+}
+.legend { display: flex; gap: 14px; font-size: 12px; color: var(--fg2); align-items: center; flex-wrap: wrap; }
+.legend span { display: inline-flex; align-items: center; gap: 5px; }
+.sw { width: 12px; height: 12px; border-radius: 2px; display: inline-block; }
+
+/* empty state */
+#welcome { padding: 48px 0; text-align: center; color: var(--fg2); line-height: 1.7; }
+#welcome b { color: var(--fg); }
+.notes { font-size: 12px; color: var(--fg2); line-height: 1.6; }
+.notes li { margin-bottom: 2px; }
+
+/* order dialog */
+dialog {
+    background: var(--panel); color: var(--fg); border: 1px solid var(--bg2); border-radius: 8px;
+    width: min(1100px, 96vw); max-height: 90vh; padding: 14px 16px;
+}
+dialog::backdrop { background: rgba(0,0,0,.5); }
+.dlg-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
+.loading { position: fixed; inset: 0; background: rgba(0,0,0,.45); display: none; align-items: center; justify-content: center; z-index: 100; color: #fff; font-size: 16px; }
+</style>
+</head>
+<body>
+<main>
+    <div class="controls">
+        <h1 style="margin:0 8px 0 0">Sales History</h1>
+        <input type="file" id="fileInput" accept=".csv,text/csv">
+        <label>Range
+            <select id="rangeSel">
+                <option value="30">Last 30 days</option>
+                <option value="90">Last 90 days</option>
+                <option value="ytd">Year to date</option>
+                <option value="365" selected>Last 12 months</option>
+                <option value="all">All</option>
+                <option value="custom">Custom…</option>
+            </select>
+        </label>
+        <span id="customRange" hidden>
+            <input type="date" id="fromDate"> – <input type="date" id="toDate">
+        </span>
+        <label>Status
+            <span class="seg" id="statusSeg">
+                <button data-v="all" class="on">All</button>
+                <button data-v="open">Open</button>
+                <button data-v="closed">Closed</button>
+            </span>
+        </label>
+        <label>Location <select id="locSel"><option value="">All</option></select></label>
+        <label>Search <input type="search" id="searchInput" placeholder="customer, ship-to, order #, item…"></label>
+        <label><input type="checkbox" id="exSamples" checked> Exclude samples</label>
+        <label title="Leave out $0 lines (bundled components, vend pack, unbagging) and fee lines like SO-UNDER $100 HANDLING FEE"><input type="checkbox" id="exService"> Exclude fees &amp; $0 lines</label>
+        <span id="status"></span>
+        <div class="chips" id="filterChips"></div>
+    </div>
+
+    <div id="welcome">
+        Export <b>Sales History OE order date</b> as a CSV, then load it with <b>Choose file</b> above (or drop it on the page).<br>
+        It shows ordered, invoiced and still-open value over time, which orders are open or closed, and how old the open ones are.<br>
+        The last file you loaded is remembered in this browser. Nothing is uploaded.
+    </div>
+
+    <div id="dash" hidden>
+        <div class="kpis" id="kpis"></div>
+
+        <div class="grid-chart">
+            <div class="panel">
+                <div class="panel-head">
+                    <h2>Sales history by order date</h2>
+                    <div class="legend" id="historyLegend"></div>
+                    <span class="seg" id="grainSeg"><button data-v="month" class="on">Month</button><button data-v="week">Week</button></span>
+                </div>
+                <div id="historyChart"></div>
+            </div>
+            <div class="panel">
+                <div class="panel-head"><h2>Open backlog by age</h2><span class="sub" id="agingSub"></span></div>
+                <div id="agingChart"></div>
+            </div>
+        </div>
+
+        <div class="panel">
+            <div class="panel-head"><h2>Open orders</h2><span><span class="sub" id="openSub"></span> <button data-csv="openOrders">CSV</button></span></div>
+            <div class="scroll" id="openOrders"></div>
+        </div>
+
+        <div class="grid2">
+            <div class="panel">
+                <div class="panel-head"><h2>Customers</h2><span><span class="sub" id="customersSub"></span> <button data-csv="customers">CSV</button></span></div>
+                <div class="scroll" id="customers"></div>
+            </div>
+            <div class="panel">
+                <div class="panel-head">
+                    <h2>Products</h2>
+                    <span class="seg" id="productSeg"><button data-v="shortCode" class="on">Short code</button><button data-v="item">Item ID</button></span>
+                    <span><span class="sub" id="productsSub"></span> <button data-csv="products">CSV</button></span>
+                </div>
+                <div class="scroll" id="products"></div>
+            </div>
+        </div>
+
+        <div class="panel">
+            <div class="panel-head"><h2>All orders</h2><span><span class="sub" id="allSub"></span> <button data-csv="allOrders">CSV</button></span></div>
+            <div class="scroll" id="allOrders"></div>
+        </div>
+
+        <div class="grid2">
+            <div class="panel">
+                <div class="panel-head"><h2>Data checks (whole file)</h2></div>
+                <div id="dq"></div>
+            </div>
+            <div class="panel">
+                <div class="panel-head"><h2>How this is calculated</h2></div>
+                <ul class="notes" id="notes"></ul>
+            </div>
+        </div>
+    </div>
+</main>
+
+<dialog id="orderDlg">
+    <div class="dlg-head"><h2 id="orderTitle"></h2><button id="orderClose">Close</button></div>
+    <div class="muted" id="orderSub" style="margin-bottom:8px"></div>
+    <div class="scroll" id="orderLines" style="max-height:60vh"></div>
+</dialog>
+
+<div class="tooltip" id="tip"></div>
+<div class="loading" id="loading">Reading file…</div>
+
+<script src="./assets/lib.js"></script>
+<script>
+"use strict";
+/* ============================================================
+   Sales History & Open Orders. Helpers (formatting, day numbers, readCsv, renderTable,
+   stackedBarChart, createCache …) come from assets/lib.js.
+   Input: "Sales History OE order date" CSV, one row per order line:
+     order_date, order_no, customer_name, ship2_name, line_no, item_id, short_code, qty_ordered,
+     qty_invoiced, complete (Y/N), unit_of_measure, pricing_unit, unit_price, pricing_unit_size, location_id
+
+   DATA FLOW
+     CSV text → buildSalesModel()  parse once → columnar typed arrays + string dictionaries,
+                                   plus per-order info and status (cached in IndexedDB)   (state.sales)
+              → computeView()      one pass over the orders in the current filters: KPIs, chart
+                                   buckets, aging, order list, customer/product totals      (state.view)
+              → render()           draw KPIs, charts and tables from state.view
+
+   OPEN vs CLOSED: a line is open when complete ≠ "Y" (the ERP's own flag). An order is
+     Open      it has an open line and nothing on it has been invoiced yet
+     Partial   it has an open line and some quantity has been invoiced
+     Closed    every line is complete
+   Status is decided from ALL of an order's lines, before any filter, so filtering by item or
+   hiding fee lines never changes whether an order counts as open.
+   ============================================================ */
+
+const CACHE_VERSION = 1;   // bump when the cached model's shape changes; older caches are ignored
+const cache = createCache({ dbName: "salesHistoryDash", version: CACHE_VERSION });
+const FLAG_OPEN = 1, FLAG_SAMPLE = 2, FLAG_SERVICE = 4;   // per-row bit flags
+const STATUS_CLOSED = 0, STATUS_OPEN = 1, STATUS_PARTIAL = 2;
+const STATUS_LABEL = ["Closed", "Open", "Partial"];
+// Fee / service lines (not product). Matched on item_id. $0 lines are flagged separately by price.
+const SERVICE_ITEM_PATTERN = /^SO-|HANDLING|\bFEE\b|FREIGHT|VEND PACK|UNBAGGING/i;
+const AGE_BUCKETS = [
+    { label: "0–7 d", max: 7 }, { label: "8–30 d", max: 30 }, { label: "31–60 d", max: 60 },
+    { label: "61–90 d", max: 90 }, { label: "90+ d", max: Infinity }
+];
+const PRODUCT_LABEL = { shortCode: "Short code", item: "Item ID" };
+
+/* Global app state. One object so it's easy to inspect in the browser console (type state). */
+const state = {
+    sales: null,             // parsed file (see buildSalesModel)
+    view: null,              // results for the current filters (see computeView)
+    range: "365",            // "30" / "90" / "365" (days back from the latest order date), "ytd", "all", "custom"
+    customFrom: null,        // day numbers for the custom range
+    customTo: null,
+    status: "all",           // "all", "open" (incl. partial) or "closed"
+    grain: "month",          // history chart buckets: "month" or "week"
+    productDimension: "shortCode",
+    location: "",            // location_id, "" = all
+    search: "",
+    excludeSamples: true,    // drop customers whose name contains "sample"
+    excludeService: false,   // drop $0 lines and fee lines
+    focus: null,             // { dimension: "customer" | "shortCode" | "item", id, name } from a table click
+    period: null,            // { start, end, label } from a history chart click
+    ageBucket: null          // index into AGE_BUCKETS from an aging chart click (open orders table only)
+};
+
+/* ---------- parsing ---------- */
+
+/* Parse the CSV into a columnar model (one typed array per column, all indexed by row).
+   Text columns are "interned": each distinct string gets an integer id, rows store the id and
+   names.customer[id] gives the text back. That keeps the model small, fast to loop over, and
+   storable in IndexedDB.
+   VALUE: qty_* are base units (each / pair); unit_price is per pricing unit (e.g. per DZ of 12), so
+     price per base unit = unit_price ÷ pricing_unit_size and line value = qty × that.
+     Example: 72 pairs at $46.72/DZ → 72 × 46.72 / 12 = $280.32.
+   Orders: per-order date/customer/ship-to/location come from the order's first line; rows are also
+   grouped by order (orderRowStart / orderRows, a counting sort) so later passes walk order by order. */
+function buildSalesModel(text, fileName) {
+    const newDictionary = () => ({ idByName: new Map(), names: [] });
+    const dictionaries = { order: newDictionary(), customer: newDictionary(), shipTo: newDictionary(), item: newDictionary(),
+                           shortCode: newDictionary(), location: newDictionary(), uom: newDictionary(), pricingUnit: newDictionary() };
+    const intern = (dictionary, name) => {
+        let id = dictionary.idByName.get(name);
+        if (id === undefined) { id = dictionary.names.length; dictionary.names.push(name); dictionary.idByName.set(name, id); }
+        return id;
+    };
+    const columns = { order: [], lineNo: [], customer: [], shipTo: [], item: [], shortCode: [], location: [], uom: [], pricingUnit: [],
+                      qtyOrdered: [], qtyInvoiced: [], price: [], pricingUnitSize: [], flags: [] };
+    const orderDay = [], orderCustomer = [], orderShipTo = [], orderLocation = [];
+    const checks = { rows: 0, dropped: 0, dropReasons: {}, overInvoiced: 0, shortClosedLines: 0, shortClosedValue: 0,
+                     openFullyInvoiced: 0, zeroPrice: 0, serviceLines: 0, negativeQty: 0, otherComplete: {} };
+    let firstDay = Infinity, lastDay = -Infinity;
+
+    readCsv(text, ["order_date", "order_no", "customer_name", "item_id", "qty_ordered", "qty_invoiced", "complete", "unit_price"], field => {
+        checks.rows++;
+        const drop = reason => { checks.dropped++; checks.dropReasons[reason] = (checks.dropReasons[reason] || 0) + 1; };
+        const day = toDay(field("order_date"));
+        const orderNo = field("order_no").trim(), itemId = field("item_id").trim();
+        const qtyOrdered = parseNumber(field("qty_ordered")), listPrice = parseNumber(field("unit_price"));
+        let qtyInvoiced = parseNumber(field("qty_invoiced"));
+        if (day == null) return drop("bad/missing order_date");
+        if (!orderNo) return drop("missing order_no");
+        if (!itemId) return drop("missing item_id");
+        if (!isFinite(qtyOrdered)) return drop("bad qty_ordered");
+        if (!isFinite(listPrice)) return drop("bad unit_price");
+        if (!isFinite(qtyInvoiced)) qtyInvoiced = 0;   // blank = nothing invoiced yet
+        let pricingUnitSize = parseNumber(field("pricing_unit_size"));
+        if (!(pricingUnitSize > 0)) pricingUnitSize = 1;
+        const price = listPrice / pricingUnitSize;
+
+        const complete = field("complete").trim().toUpperCase();
+        if (complete !== "Y" && complete !== "N") checks.otherComplete[complete || "(blank)"] = (checks.otherComplete[complete || "(blank)"] || 0) + 1;
+        const isOpen = complete !== "Y";
+        const customerName = field("customer_name").trim() || "(blank customer)";
+        let flags = isOpen ? FLAG_OPEN : 0;
+        if (/sample/i.test(customerName)) flags |= FLAG_SAMPLE;
+        if (listPrice === 0 || SERVICE_ITEM_PATTERN.test(itemId)) { flags |= FLAG_SERVICE; checks.serviceLines++; }
+        if (listPrice === 0) checks.zeroPrice++;
+        if (qtyOrdered < 0) checks.negativeQty++;
+        if (qtyInvoiced > qtyOrdered && qtyOrdered >= 0) checks.overInvoiced++;
+        if (!isOpen && qtyInvoiced < qtyOrdered) { checks.shortClosedLines++; checks.shortClosedValue += (qtyOrdered - qtyInvoiced) * price; }
+        if (isOpen && qtyOrdered > 0 && qtyInvoiced >= qtyOrdered) checks.openFullyInvoiced++;
+
+        const orderId = intern(dictionaries.order, orderNo);
+        const customerId = intern(dictionaries.customer, customerName);
+        const shipToId = intern(dictionaries.shipTo, field("ship2_name").trim() || "(blank)");
+        const locationId = intern(dictionaries.location, field("location_id").trim() || "(blank)");
+        if (orderId === orderDay.length) {   // first line of a new order
+            orderDay.push(day); orderCustomer.push(customerId); orderShipTo.push(shipToId); orderLocation.push(locationId);
+        }
+        if (day < firstDay) firstDay = day;
+        if (day > lastDay) lastDay = day;
+        columns.order.push(orderId); columns.lineNo.push(parseInt(field("line_no"), 10) || 0);
+        columns.customer.push(customerId); columns.shipTo.push(shipToId); columns.location.push(locationId);
+        columns.item.push(intern(dictionaries.item, itemId));
+        columns.shortCode.push(intern(dictionaries.shortCode, field("short_code").trim() || itemId));   // fall back to item_id
+        columns.uom.push(intern(dictionaries.uom, field("unit_of_measure").trim()));
+        columns.pricingUnit.push(intern(dictionaries.pricingUnit, field("pricing_unit").trim()));
+        columns.qtyOrdered.push(qtyOrdered); columns.qtyInvoiced.push(qtyInvoiced);
+        columns.price.push(price); columns.pricingUnitSize.push(pricingUnitSize); columns.flags.push(flags);
+    });
+
+    const rowCount = columns.order.length, orderCount = orderDay.length;
+    if (!rowCount) throw new Error("No usable rows found.");
+    // Group rows by order (counting sort): orderRows[orderRowStart[o] … orderRowStart[o+1]-1] are order o's rows.
+    const orderRowStart = new Int32Array(orderCount + 1);
+    for (const orderId of columns.order) orderRowStart[orderId + 1]++;
+    for (let orderId = 0; orderId < orderCount; orderId++) orderRowStart[orderId + 1] += orderRowStart[orderId];
+    const orderRows = new Int32Array(rowCount), fillPosition = orderRowStart.slice(0, orderCount);
+    columns.order.forEach((orderId, row) => orderRows[fillPosition[orderId]++] = row);
+    // Order status from all of its lines.
+    const orderStatus = new Uint8Array(orderCount);
+    for (let orderId = 0; orderId < orderCount; orderId++) {
+        let anyOpen = false, anyInvoiced = false;
+        for (let position = orderRowStart[orderId]; position < orderRowStart[orderId + 1]; position++) {
+            const row = orderRows[position];
+            if (columns.flags[row] & FLAG_OPEN) anyOpen = true;
+            if (columns.qtyInvoiced[row] > 0) anyInvoiced = true;
+        }
+        orderStatus[orderId] = !anyOpen ? STATUS_CLOSED : anyInvoiced ? STATUS_PARTIAL : STATUS_OPEN;
+    }
+    const names = {};
+    for (const [name, dictionary] of Object.entries(dictionaries)) names[name] = dictionary.names;
+    return {
+        version: CACHE_VERSION, fileName, loadedAt: Date.now(), rowCount, orderCount, firstDay, lastDay,
+        order: Int32Array.from(columns.order), lineNo: Int32Array.from(columns.lineNo),
+        customer: Int32Array.from(columns.customer), shipTo: Int32Array.from(columns.shipTo), item: Int32Array.from(columns.item),
+        shortCode: Int32Array.from(columns.shortCode), location: Int32Array.from(columns.location),
+        uom: Int32Array.from(columns.uom), pricingUnit: Int32Array.from(columns.pricingUnit),
+        qtyOrdered: Float64Array.from(columns.qtyOrdered), qtyInvoiced: Float64Array.from(columns.qtyInvoiced),
+        price: Float64Array.from(columns.price), pricingUnitSize: Float64Array.from(columns.pricingUnitSize), flags: Uint8Array.from(columns.flags),
+        orderDay: Int32Array.from(orderDay), orderCustomer: Int32Array.from(orderCustomer), orderShipTo: Int32Array.from(orderShipTo),
+        orderLocation: Int32Array.from(orderLocation), orderStatus, orderRowStart, orderRows,
+        names, checks
+    };
+}
+
+/* ---------- date range & chart buckets ---------- */
+
+// [from, to] day numbers for the Range control. Ranges count back from the LATEST ORDER DATE in the
+// file (not today), so an older export still shows a full window.
+function rangeBounds() {
+    const sales = state.sales, last = sales.lastDay;
+    if (state.range === "all") return [sales.firstDay, last];
+    if (state.range === "ytd") return [Math.floor(Date.UTC(dayToDate(last).getUTCFullYear(), 0, 1) / DAY_MS), last];
+    if (state.range === "custom") {
+        const from = state.customFrom ?? sales.firstDay, to = state.customTo ?? last;
+        return from <= to ? [from, to] : [to, from];
+    }
+    return [last - (+state.range - 1), last];
+}
+const mondayOf = day => day - ((weekdayOf(day) - 1 + 7) % 7);
+// Continuous list of month/week buckets covering [from, to] (empty periods included so gaps show).
+function makeBuckets(from, to) {
+    const buckets = [];
+    if (state.grain === "week") {
+        for (let start = mondayOf(from); start <= to; start += 7)
+            buckets.push({ start, end: start + 6, label: formatDay(start) });
+    } else {
+        for (let month = monthIndexOf(from); month <= monthIndexOf(to); month++) {
+            const start = monthStartDay(month);
+            buckets.push({ start, end: monthStartDay(month + 1) - 1, label: formatMonth(start) });
+        }
+    }
+    const firstStart = buckets[0].start;
+    const indexOf = state.grain === "week" ? day => (mondayOf(day) - firstStart) / 7 : day => monthIndexOf(day) - monthIndexOf(firstStart);
+    buckets.forEach(bucket => Object.assign(bucket, { ordered: 0, invoiced: 0, open: 0, shortClosed: 0, orders: 0 }));
+    return { buckets, indexOf };
+}
+const ageBucketOf = age => AGE_BUCKETS.findIndex(bucket => age <= bucket.max);
+
+/* ---------- the view (re-run on any filter change) ----------
+   Walks every order in the date range once, and each of its rows that pass the row filters
+   (location, samples, fee lines, focus, search). Builds:
+     buckets    per month/week: ordered / invoiced / open / short-closed $ (whole range; ignores the period click)
+     orders     one record per order with at least one kept row, inside the clicked period if any
+     groups     per-customer and per-product totals (typed arrays indexed by dictionary id)
+     totals     KPI sums
+   Values per line:  ordered = qty_ordered × price, invoiced = qty_invoiced × price,
+     open = (qty_ordered − qty_invoiced) × price on open lines, short-closed = the same on closed lines. */
+function computeView() {
+    const sales = state.sales, [from, to] = rangeBounds(), asOf = sales.lastDay;
+    const { buckets, indexOf } = makeBuckets(from, to);
+    const period = state.period, focus = state.focus;
+    const locationId = state.location ? sales.names.location.indexOf(state.location) : -1;
+    // Search: precompute which dictionary entries match, so each row check is a few array lookups.
+    const term = state.search.trim().toLowerCase();
+    const matchesOf = dictionaryName => {
+        const names = sales.names[dictionaryName], matches = new Uint8Array(names.length);
+        names.forEach((name, id) => { if (name.toLowerCase().includes(term)) matches[id] = 1; });
+        return matches;
+    };
+    const search = term ? { order: matchesOf("order"), customer: matchesOf("customer"), shipTo: matchesOf("shipTo"),
+                            item: matchesOf("item"), shortCode: matchesOf("shortCode") } : null;
+    const newGroup = dimension => {
+        const size = sales.names[dimension].length;
+        return { dimension, ordered: new Float64Array(size), invoiced: new Float64Array(size), open: new Float64Array(size),
+                 qty: new Float64Array(size), lines: new Int32Array(size), orders: new Int32Array(size), openOrders: new Int32Array(size),
+                 lastDay: new Int32Array(size).fill(-1), lastOrder: new Int32Array(size).fill(-1) };
+    };
+    const groups = { customer: newGroup("customer"), product: newGroup(state.productDimension) };
+    const addToGroup = (group, id, orderId, status, day, ordered, invoiced, open, qty) => {
+        group.ordered[id] += ordered; group.invoiced[id] += invoiced; group.open[id] += open; group.qty[id] += qty; group.lines[id]++;
+        if (group.lastOrder[id] !== orderId) {   // rows are walked order by order, so this counts each order once
+            group.lastOrder[id] = orderId; group.orders[id]++;
+            if (status !== STATUS_CLOSED) group.openOrders[id]++;
+            if (day > group.lastDay[id]) group.lastDay[id] = day;
+        }
+    };
+    const totals = { ordered: 0, invoiced: 0, open: 0, shortClosed: 0, lines: 0, openLines: 0, closedQtyOrdered: 0, closedQtyInvoiced: 0 };
+    const orders = [];
+
+    for (let orderId = 0; orderId < sales.orderCount; orderId++) {
+        const day = sales.orderDay[orderId];
+        if (day < from || day > to) continue;
+        const status = sales.orderStatus[orderId];
+        if (state.status === "open" && status === STATUS_CLOSED) continue;
+        if (state.status === "closed" && status !== STATUS_CLOSED) continue;
+        const inPeriod = !period || (day >= period.start && day <= period.end);
+        const bucket = buckets[indexOf(day)];
+        let anyRowKept = false, record = null;
+        for (let position = sales.orderRowStart[orderId]; position < sales.orderRowStart[orderId + 1]; position++) {
+            const row = sales.orderRows[position], flags = sales.flags[row];
+            if (state.excludeSamples && (flags & FLAG_SAMPLE)) continue;
+            if (state.excludeService && (flags & FLAG_SERVICE)) continue;
+            if (locationId >= 0 && sales.location[row] !== locationId) continue;
+            if (focus && sales[focus.dimension][row] !== focus.id) continue;
+            if (search && !(search.order[orderId] || search.customer[sales.customer[row]] || search.shipTo[sales.shipTo[row]]
+                            || search.item[sales.item[row]] || search.shortCode[sales.shortCode[row]])) continue;
+            const price = sales.price[row], qtyOrdered = sales.qtyOrdered[row], qtyInvoiced = sales.qtyInvoiced[row];
+            const isOpen = (flags & FLAG_OPEN) !== 0, remaining = Math.max(qtyOrdered - qtyInvoiced, 0) * price;
+            const ordered = qtyOrdered * price, invoiced = qtyInvoiced * price;
+            const open = isOpen ? remaining : 0, shortClosed = isOpen ? 0 : remaining;
+            if (!anyRowKept) { anyRowKept = true; bucket.orders++; }
+            bucket.ordered += ordered; bucket.invoiced += invoiced; bucket.open += open; bucket.shortClosed += shortClosed;
+            if (!inPeriod) continue;   // outside the clicked period: counted in the chart only
+            if (!record) {
+                record = { id: orderId, orderNo: sales.names.order[orderId], day, age: asOf - day, status,
+                           customer: sales.names.customer[sales.orderCustomer[orderId]], shipTo: sales.names.shipTo[sales.orderShipTo[orderId]],
+                           location: sales.names.location[sales.orderLocation[orderId]],
+                           totalLines: sales.orderRowStart[orderId + 1] - sales.orderRowStart[orderId],
+                           lines: 0, openLines: 0, ordered: 0, invoiced: 0, open: 0, shortClosed: 0 };
+                orders.push(record);
+            }
+            record.lines++; if (isOpen) record.openLines++;
+            record.ordered += ordered; record.invoiced += invoiced; record.open += open; record.shortClosed += shortClosed;
+            totals.ordered += ordered; totals.invoiced += invoiced; totals.open += open; totals.shortClosed += shortClosed;
+            totals.lines++; if (isOpen) totals.openLines++;
+            if (!isOpen && price > 0 && qtyOrdered > 0) { totals.closedQtyOrdered += qtyOrdered; totals.closedQtyInvoiced += qtyInvoiced; }
+            addToGroup(groups.customer, sales.customer[row], orderId, status, day, ordered, invoiced, open, qtyOrdered);
+            addToGroup(groups.product, sales[state.productDimension][row], orderId, status, day, ordered, invoiced, open, qtyOrdered);
+        }
+    }
+
+    const openOrders = orders.filter(order => order.status !== STATUS_CLOSED);
+    const aging = AGE_BUCKETS.map(bucket => ({ label: bucket.label, open: 0, orders: 0 }));
+    for (const order of openOrders) { const agingBucket = aging[ageBucketOf(order.age)]; agingBucket.open += order.open; agingBucket.orders++; }
+    const groupRows = group => {
+        const rows = [], names = sales.names[group.dimension];
+        for (let id = 0; id < names.length; id++) {
+            if (!group.lines[id]) continue;
+            rows.push({ id, name: names[id], ordered: group.ordered[id], invoiced: group.invoiced[id], open: group.open[id], qty: group.qty[id],
+                        lines: group.lines[id], orders: group.orders[id], openOrders: group.openOrders[id], lastDay: group.lastDay[id] });
+        }
+        return rows.sort((a, b) => b.ordered - a.ordered);
+    };
+    const countByStatus = [0, 0, 0];
+    for (const order of orders) countByStatus[order.status]++;
+    state.view = {
+        from, to, asOf, buckets, orders, openOrders, aging, totals, countByStatus,
+        customers: groupRows(groups.customer), products: groupRows(groups.product),
+        selectedBucket: period ? buckets.findIndex(bucket => bucket.start === period.start) : -1
+    };
+}
+
+/* ---------- rendering ---------- */
+
+const statusTag = status => `<span class="tag ${["", "open", "partial"][status]}">${STATUS_LABEL[status]}</span>`;
+const severityOfAge = age => age > 60 ? "high" : age > 30 ? "med" : "low";
+const ageHtml = order => `<span class="sev ${severityOfAge(order.age)}"><i></i>${order.age} d</span>`;
+const moneyOrDash = value => value ? formatMoney(value) : '<span class="muted">—</span>';
+
+function render() {
+    computeView();
+    renderChips();
+    renderKpis();
+    renderHistoryChart();
+    renderAgingChart();
+    renderOrderTables();
+    renderGroupTables();
+    renderDataChecks();
+    renderNotes();
+}
+
+// Active click-filters (focus / period / age) as removable chips in the control bar.
+function renderChips() {
+    const chips = [];
+    if (state.focus) chips.push({ key: "focus", text: `${state.focus.dimension === "customer" ? "Customer" : PRODUCT_LABEL[state.focus.dimension]}: ${state.focus.name}` });
+    if (state.period) chips.push({ key: "period", text: `Period: ${state.period.label}` });
+    if (state.ageBucket != null) chips.push({ key: "ageBucket", text: `Open orders aged ${AGE_BUCKETS[state.ageBucket].label}` });
+    byId("filterChips").innerHTML = chips.map(chip =>
+        `<button class="chip" data-k="${chip.key}" title="Remove this filter">${escapeHtml(truncateText(chip.text, 60))}<b>×</b></button>`).join("");
+    byId("filterChips").querySelectorAll(".chip").forEach(chip => chip.addEventListener("click", () => { state[chip.dataset.k] = null; render(); }));
+}
+
+function renderKpis() {
+    const { totals, orders, openOrders, countByStatus, customers, asOf } = state.view;
+    // oldest order that still has something to ship (skips open credits / returns, which have no open $)
+    const oldest = openOrders.reduce((best, order) => order.open > 0 && (!best || order.age > best.age) ? order : best, null);
+    const over30 = openOrders.filter(order => order.age > 30);
+    const fillRate = totals.closedQtyOrdered ? totals.closedQtyInvoiced / totals.closedQtyOrdered : null;
+    const tiles = [
+        { label: "Ordered", value: formatMoneyShort(totals.ordered), lines: [
+            `${formatQty(orders.length)} orders · ${formatQty(totals.lines)} lines`,
+            `Avg order ${orders.length ? formatMoneyShort(totals.ordered / orders.length) : "—"}`] },
+        { label: "Invoiced", value: formatMoneyShort(totals.invoiced), lines: [
+            `${formatPct(totals.ordered ? totals.invoiced / totals.ordered : null)} of ordered`,
+            `Short-closed ${formatMoneyShort(totals.shortClosed)}`] },
+        { label: "Open backlog", value: formatMoneyShort(totals.open), lines: [
+            `${formatQty(openOrders.length)} open orders · ${formatQty(totals.openLines)} open lines`,
+            `${formatMoneyShort(over30.reduce((sum, order) => sum + order.open, 0))} on orders > 30 days old`] },
+        { label: "Orders by status", value: `${formatQty(countByStatus[STATUS_OPEN] + countByStatus[STATUS_PARTIAL])} / ${formatQty(countByStatus[STATUS_CLOSED])}`, lines: [
+            `open / closed`,
+            `${formatQty(countByStatus[STATUS_OPEN])} not started · ${formatQty(countByStatus[STATUS_PARTIAL])} partially invoiced`] },
+        { label: "Oldest open order (with open $)", value: oldest ? `${oldest.age} days` : "—", lines: oldest ? [
+            `#${escapeHtml(oldest.orderNo)} · ${formatDayWithYear(oldest.day)}`,
+            `<span title="${escapeHtml(oldest.customer)}">${escapeHtml(truncateText(oldest.customer, 30))}</span>`] : ["No open orders"] },
+        { label: "Fill rate (closed lines)", value: fillRate == null ? "—" : (fillRate * 100).toFixed(1) + "%", lines: [
+            "invoiced ÷ ordered qty, priced lines", `${formatQty(customers.length)} customers ordering`] }
+    ];
+    byId("kpis").innerHTML = tiles.map(tile =>
+        `<div class="kpi"><div class="lbl">${escapeHtml(tile.label)}</div><div class="val">${tile.value}</div><div class="cmp">${tile.lines.filter(Boolean).join("<br>")}</div></div>`).join("");
+    byId("status").textContent = `${state.sales.fileName} · ${formatQty(state.sales.rowCount)} lines · ${formatDayWithYear(state.view.from)} – ${formatDayWithYear(state.view.to)} · ages as of ${formatDayWithYear(asOf)}`;
+}
+
+// Monthly/weekly ordered $ split into invoiced, still open and short-closed. Click a bar to filter everything else to it.
+function renderHistoryChart() {
+    const view = state.view;
+    const series = [{ name: "Invoiced", color: "var(--bar)" }, { name: "Open", color: "var(--accent)" }, { name: "Short-closed", color: "var(--bg3)" }];
+    byId("historyLegend").innerHTML = legendHtml(series, `<span class="muted">click a bar to filter</span>`);
+    stackedBarChart(byId("historyChart"), view.buckets.map(bucket => ({ ...bucket, segments: [bucket.invoiced, bucket.open, bucket.shortClosed] })), series, {
+        height: 240, axisFormat: formatMoneyShort, selectedIndex: view.selectedBucket,
+        tooltip: bucket => `<b>${state.grain === "week" ? "Week of " + formatDayWithYear(bucket.start) : formatMonth(bucket.start)}</b>` +
+            `<br>Ordered ${formatMoney(bucket.ordered)} · ${formatQty(bucket.orders)} orders` +
+            `<br>Invoiced ${formatMoney(bucket.invoiced)}<br>Open ${formatMoney(bucket.open)}<br>Short-closed ${formatMoney(bucket.shortClosed)}`,
+        onClick: bucketIndex => {
+            const bucket = view.buckets[bucketIndex];
+            state.period = state.period && state.period.start === bucket.start ? null
+                : { start: bucket.start, end: bucket.end, label: state.grain === "week" ? "week of " + formatDay(bucket.start) : formatMonth(bucket.start) };
+            render();
+        }
+    });
+}
+
+// Open $ by order age. Click a bar to limit the open orders table to that age band.
+function renderAgingChart() {
+    const aging = state.view.aging;
+    byId("agingSub").textContent = `as of ${formatDay(state.view.asOf)}`;
+    stackedBarChart(byId("agingChart"), aging.map(bucket => ({ ...bucket, segments: [bucket.open] })), [{ name: "Open $", color: "var(--accent)" }], {
+        height: 240, axisFormat: formatMoneyShort, selectedIndex: state.ageBucket ?? -1,
+        tooltip: bucket => `<b>${bucket.label}</b><br>Open ${formatMoney(bucket.open)}<br>${formatQty(bucket.orders)} orders`,
+        onClick: bucketIndex => { state.ageBucket = state.ageBucket === bucketIndex ? null : bucketIndex; render(); }
+    });
+}
+
+const orderColumns = () => [
+    { field: "orderNo", label: "Order", nowrap: true },
+    { field: "day", label: "Date", format: formatDayWithYear, csv: order => isoDay(order.day), nowrap: true },
+    { field: "age", label: "Age", numeric: true, html: ageHtml, csv: order => order.age },
+    { field: "customer", label: "Customer", truncate: true },
+    { field: "shipTo", label: "Ship to", truncate: true },
+    { field: "location", label: "Loc" },
+    { field: "openLines", label: "Open / lines", numeric: true, html: order => `${order.openLines} / ${order.totalLines}`, csv: order => order.openLines },
+    { field: "ordered", label: "Ordered", numeric: true, format: formatMoney },
+    { field: "invoiced", label: "Invoiced", numeric: true, format: formatMoney },
+    { field: "open", label: "Open $", numeric: true, html: order => moneyOrDash(order.open) },
+    { field: "status", label: "Status", sort: order => STATUS_LABEL[order.status],
+      html: order => statusTag(order.status) + (order.ordered < 0 ? ' <span class="tag" title="Negative qty: a credit or return">credit</span>' : ""),
+      csv: order => STATUS_LABEL[order.status] + (order.ordered < 0 ? " (credit)" : "") }
+];
+
+function renderOrderTables() {
+    const view = state.view;
+    let openOrders = view.openOrders;
+    if (state.ageBucket != null) openOrders = openOrders.filter(order => ageBucketOf(order.age) === state.ageBucket);
+    openOrders = openOrders.slice().sort((a, b) => b.age - a.age || b.open - a.open);
+    byId("openSub").textContent = `${formatQty(openOrders.length)} orders · ${formatMoney(openOrders.reduce((sum, order) => sum + order.open, 0))} open · oldest first · click for lines`;
+    renderTable("openOrders", orderColumns(), openOrders, {
+        onRowClick: order => openOrderDialog(order.id), limit: 500,
+        empty: state.status === "closed" ? "Status is set to Closed." : "No open orders in these filters."
+    });
+    const allOrders = view.orders.slice().sort((a, b) => b.day - a.day || b.orderNo.localeCompare(a.orderNo));
+    byId("allSub").textContent = `${formatQty(allOrders.length)} orders · newest first · click for lines`;
+    renderTable("allOrders", orderColumns(), allOrders, { onRowClick: order => openOrderDialog(order.id), limit: 500, empty: "No orders in these filters." });
+}
+
+// Customer and product totals. Clicking a row filters the whole dashboard to it (click the chip to clear).
+function renderGroupTables() {
+    const view = state.view, productLabel = PRODUCT_LABEL[state.productDimension];
+    const focusOn = dimension => entry => { state.focus = { dimension, id: entry.id, name: entry.name }; render(); };
+    const valueColumns = [
+        { field: "orders", label: "Orders", numeric: true, format: formatQty },
+        { field: "openOrders", label: "Open", numeric: true, format: value => value ? formatQty(value) : "—" },
+        { field: "ordered", label: "Ordered", numeric: true, format: formatMoney },
+        { field: "invoiced", label: "Invoiced", numeric: true, format: formatMoney },
+        { field: "open", label: "Open $", numeric: true, html: entry => moneyOrDash(entry.open) }
+    ];
+    byId("customersSub").textContent = `${formatQty(view.customers.length)} customers · click to filter`;
+    renderTable("customers", [
+        { field: "name", label: "Customer", truncate: true }, ...valueColumns,
+        { field: "lastDay", label: "Last order", format: formatDay, csv: entry => isoDay(entry.lastDay), nowrap: true }
+    ], view.customers, { onRowClick: focusOn("customer"), limit: 300, empty: "No customers in these filters." });
+    byId("productsSub").textContent = `${formatQty(view.products.length)} ${productLabel === "Item ID" ? "items" : "short codes"} · click to filter`;
+    renderTable("products", [
+        { field: "name", label: productLabel, truncate: true },
+        { field: "qty", label: "Qty", numeric: true, format: formatQty }, ...valueColumns
+    ], view.products, { onRowClick: focusOn(state.productDimension), limit: 300, empty: "No products in these filters." });
+}
+
+// Pop-up with every line of one order (unfiltered, so it always shows the whole order).
+function openOrderDialog(orderId) {
+    const sales = state.sales, status = sales.orderStatus[orderId];
+    const lines = [];
+    for (let position = sales.orderRowStart[orderId]; position < sales.orderRowStart[orderId + 1]; position++) {
+        const row = sales.orderRows[position], price = sales.price[row], isOpen = (sales.flags[row] & FLAG_OPEN) !== 0;
+        const qtyOrdered = sales.qtyOrdered[row], qtyInvoiced = sales.qtyInvoiced[row];
+        lines.push({
+            lineNo: sales.lineNo[row], item: sales.names.item[sales.item[row]], shortCode: sales.names.shortCode[sales.shortCode[row]],
+            uom: sales.names.uom[sales.uom[row]], qtyOrdered, qtyInvoiced, openQty: isOpen ? Math.max(qtyOrdered - qtyInvoiced, 0) : 0,
+            listPrice: price * sales.pricingUnitSize[row], pricingUnit: sales.names.pricingUnit[sales.pricingUnit[row]],
+            ordered: qtyOrdered * price, invoiced: qtyInvoiced * price, open: isOpen ? Math.max(qtyOrdered - qtyInvoiced, 0) * price : 0,
+            isOpen, flags: sales.flags[row]
+        });
+    }
+    lines.sort((a, b) => a.lineNo - b.lineNo);
+    const sum = field => lines.reduce((total, line) => total + line[field], 0);
+    const age = sales.lastDay - sales.orderDay[orderId];
+    byId("orderTitle").innerHTML = `Order ${escapeHtml(sales.names.order[orderId])} ${statusTag(status)}`;
+    byId("orderSub").innerHTML = `${escapeHtml(sales.names.customer[sales.orderCustomer[orderId]])} · ship to ${escapeHtml(sales.names.shipTo[sales.orderShipTo[orderId]])}` +
+        ` · loc ${escapeHtml(sales.names.location[sales.orderLocation[orderId]])}<br>Ordered ${formatDayWithYear(sales.orderDay[orderId])} (${age} days ago)` +
+        ` · ${lines.length} lines · ordered ${formatMoney(sum("ordered"))} · invoiced ${formatMoney(sum("invoiced"))} · open ${formatMoney(sum("open"))}`;
+    renderTable("orderLines", [
+        { field: "lineNo", label: "Line", numeric: true },
+        { field: "item", label: "Item", truncate: true },
+        { field: "shortCode", label: "Short code", truncate: true },
+        { field: "uom", label: "UOM" },
+        { field: "qtyOrdered", label: "Ordered", numeric: true, format: formatQty },
+        { field: "qtyInvoiced", label: "Invoiced", numeric: true, format: formatQty },
+        { field: "openQty", label: "Open qty", numeric: true, html: line => line.openQty ? formatQty(line.openQty) : '<span class="muted">—</span>' },
+        { field: "listPrice", label: "Price", numeric: true, html: line => `${formatMoneyCents(line.listPrice)}<span class="muted">/${escapeHtml(line.pricingUnit)}</span>` },
+        { field: "ordered", label: "Ordered $", numeric: true, format: formatMoneyCents },
+        { field: "invoiced", label: "Invoiced $", numeric: true, format: formatMoneyCents },
+        { field: "open", label: "Open $", numeric: true, html: line => moneyOrDash(line.open) },
+        { label: "Status", sort: line => line.isOpen ? 1 : 0,
+          html: line => (line.isOpen ? '<span class="tag open">Open</span>' : '<span class="tag">Complete</span>') +
+                        (line.flags & FLAG_SERVICE ? ' <span class="tag" title="$0 or fee line">fee / $0</span>' : "") }
+    ], lines, { highlight: line => line.isOpen });
+    byId("orderDlg").showModal();
+}
+
+// "Data checks" panel: whole-file counts collected while parsing.
+function renderDataChecks() {
+    const sales = state.sales, checks = sales.checks;
+    const openLines = sales.flags.reduce((count, flags) => count + (flags & FLAG_OPEN ? 1 : 0), 0);
+    const openOrders = sales.orderStatus.reduce((count, status) => count + (status !== STATUS_CLOSED ? 1 : 0), 0);
+    const rows = [
+        ["File", escapeHtml(sales.fileName)],
+        ["Lines read", formatQty(checks.rows)],
+        ["Order dates", `${formatDayWithYear(sales.firstDay)} – ${formatDayWithYear(sales.lastDay)}`],
+        ["Orders / customers", `${formatQty(sales.orderCount)} / ${formatQty(sales.names.customer.length)}`],
+        ["Open lines / orders with an open line", `${formatQty(openLines)} / ${formatQty(openOrders)}`],
+        ["Lines dropped (unusable)", checks.dropped
+            ? `${formatQty(checks.dropped)}: ` + Object.entries(checks.dropReasons).map(([reason, count]) => `${escapeHtml(reason)} ${count}`).join(", ") : "0"],
+        ["Closed lines invoiced short of ordered", `${formatQty(checks.shortClosedLines)} (${formatMoney(checks.shortClosedValue)}), mostly $0 component lines`],
+        ["Open lines already fully invoiced", formatQty(checks.openFullyInvoiced)],
+        ["Invoiced more than ordered", formatQty(checks.overInvoiced)],
+        ["$0 lines / all fee & $0 lines", `${formatQty(checks.zeroPrice)} / ${formatQty(checks.serviceLines)}`],
+        ["Negative qty (credits)", formatQty(checks.negativeQty)],
+        ...(Object.keys(checks.otherComplete).length ? [["Unexpected 'complete' values (treated as open)",
+            Object.entries(checks.otherComplete).map(([value, count]) => `${escapeHtml(value)} ${count}`).join(", ")]] : []),
+        ["Locations", sales.names.location.map(escapeHtml).join(", ")]
+    ];
+    byId("dq").innerHTML = "<table><tbody>" + rows.map(([label, value]) => `<tr><td class="muted">${label}</td><td>${value}</td></tr>`).join("") + "</tbody></table>";
+}
+
+// "How this is calculated" panel.
+function renderNotes() {
+    const notes = [
+        `<b>Line value</b> = qty × unit_price ÷ pricing_unit_size (qty is in base units; price is per pricing unit, e.g. per DZ of 12). <b>Ordered</b> uses qty_ordered, <b>Invoiced</b> uses qty_invoiced.`,
+        `<b>Open</b> = what is left to invoice (qty_ordered − qty_invoiced) on lines with complete ≠ Y. <b>Short-closed</b> = the same gap on completed lines: cancelled or not shipped, including $0 component lines.`,
+        `An order is <b>Open</b> if any line is open and nothing has been invoiced, <b>Partial</b> if some of it has been invoiced, and <b>Closed</b> when every line is complete. Status is judged on the whole order, before filters.`,
+        `<b>Age</b> = days from order date to the latest order date in the file (${formatDayWithYear(state.sales.lastDay)}), which is about when the file was exported. Ranges also count back from that date.`,
+        `<b>Fill rate</b> = invoiced ÷ ordered qty on completed lines with a price above $0.`,
+        `Samples (customer name contains "sample") are ${state.excludeSamples ? "excluded" : "included"}. Fee and $0 lines are ${state.excludeService ? "excluded" : "included"}. Search matches customer, ship-to, order #, item and short code; totals then cover only matching lines.`,
+        `Click a chart bar, customer or product to filter; remove filters with the chips at the top. CSV buttons export every row of their table, in the order shown.`
+    ];
+    byId("notes").innerHTML = notes.map(note => `<li>${note}</li>`).join("");
+}
+
+/* ---------- loading ---------- */
+
+function showDashboard() {
+    byId("welcome").hidden = true;
+    byId("dash").hidden = false;
+    const locationSelect = byId("locSel");
+    locationSelect.innerHTML = '<option value="">All</option>' + state.sales.names.location.slice().sort()
+        .map(location => `<option value="${escapeHtml(location)}">${escapeHtml(location)}</option>`).join("");
+    if (!state.sales.names.location.includes(state.location)) state.location = "";
+    locationSelect.value = state.location;
+    state.focus = null; state.period = null; state.ageBucket = null;
+    render();
+}
+
+// Reads a file chosen or dropped by the user. The file is read locally (file.text()); nothing is uploaded.
+async function handleFile(file) {
+    if (!file) return;
+    byId("loading").style.display = "flex";
+    await new Promise(resolve => setTimeout(resolve, 30));   // let the overlay paint before parsing blocks the page
+    try {
+        loadSalesText(await file.text(), file.name);
+        cache.save("model", state.sales);
+    } catch (error) {
+        console.error(error);
+        alert("Could not read that file: " + error.message);
+    } finally { byId("loading").style.display = "none"; }
+}
+// Parse CSV text and show the dashboard (also handy from the browser console for testing).
+function loadSalesText(text, fileName) {
+    state.sales = buildSalesModel(text, fileName);
+    showDashboard();
+}
+
+/* ---------- wire up the controls ---------- */
+function wireSegment(segmentId, onChange) {
+    byId(segmentId).querySelectorAll("button").forEach(clickedButton => clickedButton.addEventListener("click", () => {
+        byId(segmentId).querySelectorAll("button").forEach(button => button.classList.toggle("on", button === clickedButton));
+        onChange(clickedButton.dataset.v);
+    }));
+}
+const rerender = () => { if (state.sales) render(); };
+byId("fileInput").addEventListener("change", event => handleFile(event.target.files[0]));
+byId("rangeSel").addEventListener("change", event => {
+    state.range = event.target.value;
+    byId("customRange").hidden = state.range !== "custom";
+    if (state.range === "custom" && state.sales && state.customFrom == null) {
+        [state.customFrom, state.customTo] = [state.sales.lastDay - 364, state.sales.lastDay];
+        byId("fromDate").value = isoDay(state.customFrom); byId("toDate").value = isoDay(state.customTo);
+    }
+    state.period = null; rerender();
+});
+byId("fromDate").addEventListener("change", event => { state.customFrom = toDay(event.target.value); state.period = null; rerender(); });
+byId("toDate").addEventListener("change", event => { state.customTo = toDay(event.target.value); state.period = null; rerender(); });
+wireSegment("statusSeg", value => { state.status = value; rerender(); });
+wireSegment("grainSeg", value => { state.grain = value; state.period = null; rerender(); });
+wireSegment("productSeg", value => {
+    state.productDimension = value;
+    if (state.focus && state.focus.dimension !== "customer") state.focus = null;   // a short-code focus doesn't carry over to items
+    resetTableSort("products"); rerender();
+});
+byId("locSel").addEventListener("change", event => { state.location = event.target.value; rerender(); });
+let searchTimer;
+byId("searchInput").addEventListener("input", event => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => { state.search = event.target.value; rerender(); }, 250);
+});
+byId("exSamples").addEventListener("change", event => { state.excludeSamples = event.target.checked; rerender(); });
+byId("exService").addEventListener("change", event => { state.excludeService = event.target.checked; rerender(); });
+const fileStamp = () => state.sales ? isoDay(state.sales.lastDay) : "";
+document.querySelectorAll("[data-csv]").forEach(button => button.addEventListener("click", () =>
+    downloadTableCsv(button.dataset.csv, `${button.dataset.csv}_${fileStamp()}.csv`)));
+byId("orderClose").addEventListener("click", () => byId("orderDlg").close());
+byId("orderDlg").addEventListener("click", event => { if (event.target === byId("orderDlg")) byId("orderDlg").close(); });
+let resizeTimer;
+window.addEventListener("resize", () => {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => { if (state.view) { renderHistoryChart(); renderAgingChart(); } }, 200);
+});
+document.addEventListener("dragover", event => event.preventDefault());
+document.addEventListener("drop", event => { event.preventDefault(); handleFile(event.dataTransfer.files[0]); });
+
+// On page open: restore the last loaded file from IndexedDB, if any.
+(async () => {
+    const cachedSales = await cache.load("model");
+    if (cachedSales && cachedSales.rowCount) {
+        state.sales = cachedSales;
+        try { showDashboard(); } catch (error) { console.warn(error); }
+    }
+})();
+</script>
+</body>
+</html>
