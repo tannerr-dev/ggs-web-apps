@@ -1,6 +1,6 @@
 "use strict";
 /* ============================================================
-   Shared helpers for the GGS web tools (weekly_sales, open_po_analysis, sales_history …).
+   Shared helpers for the GGS web tools (weekly_sales, sales_history, open_po_analysis, po_history_analysis …).
 
    Load it before the page's own script:
        <script src="./assets/lib.js"></script>
